@@ -9,32 +9,16 @@ mod applescript;
 pub mod ghostty;
 
 use crate::{Result, invalid};
-use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-/// One pane as its terminal application reports it.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+/// One pane as its terminal application reports it: its identity, and the
+/// controlling terminal of what runs in it. Nothing else about a pane is used.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Surface {
-    #[serde(rename = "terminal_key")]
     pub id: Uuid,
-    pub window_id: String,
-    pub tab_id: String,
-    pub tab_index: u32,
-    pub cwd: PathBuf,
     pub tty: String,
-    pub pid: u32,
-    #[serde(default)]
-    pub window_title: String,
-    #[serde(default)]
-    pub tab_title: String,
-    #[serde(default)]
-    pub tab_selected: bool,
-    #[serde(default, rename = "terminal_title")]
-    pub title: String,
-    #[serde(default)]
-    pub focused: bool,
 }
 
 /// One cell of the grid beside the sidebar: where it starts and what it runs.
@@ -81,22 +65,27 @@ pub fn host() -> Result<Box<dyn Terminals>> {
     ))
 }
 
-/// Parses an inventory listing and rejects one that cannot be trusted.
+/// Parses a pane listing, one `id<TAB>tty` per line, and rejects one that
+/// cannot be trusted.
 pub fn parse_inventory(input: &str) -> Result<Vec<Surface>> {
-    let mut rows: Vec<Surface> = serde_json::from_str(input)?;
+    let mut rows = Vec::new();
     let mut seen = HashSet::new();
-    for row in &mut rows {
-        if !seen.insert(row.id) {
+    for line in input.lines().filter(|line| !line.trim().is_empty()) {
+        let (id, tty) = line
+            .split_once('\t')
+            .ok_or_else(|| invalid("malformed terminal listing"))?;
+        let id = Uuid::parse_str(id.trim()).map_err(|_| invalid("invalid terminal ID"))?;
+        if !seen.insert(id) {
             return Err(invalid("duplicate native terminal UUID in inventory"));
         }
-        if row.tty.chars().any(char::is_control)
-            || (!row.tty.is_empty() && !row.tty.starts_with("/dev/"))
-        {
+        let tty = tty.trim();
+        if tty.chars().any(char::is_control) || (!tty.is_empty() && !tty.starts_with("/dev/")) {
             return Err(invalid("invalid terminal TTY"));
         }
-        row.window_title.retain(|c| !c.is_control());
-        row.tab_title.retain(|c| !c.is_control());
-        row.title.retain(|c| !c.is_control());
+        rows.push(Surface {
+            id,
+            tty: tty.to_owned(),
+        });
     }
     Ok(rows)
 }

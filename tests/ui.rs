@@ -97,14 +97,105 @@ fn movement_stops_at_the_ends_and_jumps_to_them() {
 }
 
 #[test]
-fn every_action_names_its_session_by_key() {
+fn enter_opens_a_map_of_the_grid_to_pick_a_pane() {
+    let place = |key: &str, cursor: usize| Mode::Place {
+        key: key.to_owned(),
+        cursor,
+    };
     let mut state = state();
     state.layout = GridLayout::Grid2x2;
+    let api = state.selected.clone().unwrap();
+    // It is on screen already: the cursor starts on its own pane, and Enter
+    // there focuses it.
+    assert!(press(&mut state, &[key(Key::Enter)]).is_empty());
+    assert_eq!(state.mode, place(&api, 0));
+    let (_, text) = frame(&mut state, 34, 22);
+    assert!(text.contains("where does api-gateway go?"), "{text}");
+    assert!(text.contains("↵ focus it"), "{text}");
+    assert_eq!(
+        press(&mut state, &[key(Key::Enter)]),
+        [Effect::Show(api.clone())]
+    );
+    assert_eq!(state.mode, Mode::Normal);
+    // One to the right is billing, so the two would trade places.
+    press(&mut state, &[key(Key::Enter), key(Key::Right)]);
+    let (_, text) = frame(&mut state, 34, 22);
+    assert!(text.contains("↵ swap with billing"), "{text}");
+    // A coordinator that is on screen can only trade places: the cursor does
+    // not go past the panes that exist.
+    press(
+        &mut state,
+        &[key(Key::Down), key(Key::Right), key(Key::Right)],
+    );
+    assert_eq!(state.mode, place(&api, 1));
+    assert_eq!(
+        press(&mut state, &[key(Key::Enter)]),
+        [Effect::Place {
+            key: api.clone(),
+            slot: 1
+        }]
+    );
+
+    // A hidden one starts on the first free pane. It can take that pane or
+    // replace what is in another.
+    press(&mut state, &[ch('j'), ch('j')]);
+    let mobile = state.selected.clone().unwrap();
+    assert_eq!(state.selected().unwrap().project, "mobile-app");
+    press(&mut state, &[key(Key::Enter)]);
+    assert_eq!(state.mode, place(&mobile, 2));
+    let (_, text) = frame(&mut state, 34, 22);
+    assert!(text.contains("↵ put it here"), "{text}");
+    press(&mut state, &[key(Key::Up)]);
+    let (_, text) = frame(&mut state, 34, 22);
+    assert!(text.contains("↵ replace api-gateway"), "{text}");
+    assert!(text.lines().all(|line| text_width(line) <= 34), "{text}");
+    // A pane can only be added after the last one.
+    press(&mut state, &[key(Key::Down), key(Key::Right)]);
+    assert_eq!(state.mode, place(&mobile, 2));
+    assert_eq!(
+        press(&mut state, &[key(Key::Enter)]),
+        [Effect::Place {
+            key: mobile.clone(),
+            slot: 2
+        }]
+    );
+    // A digit picks a pane directly. Escape leaves without doing anything.
+    press(&mut state, &[key(Key::Enter)]);
+    assert_eq!(
+        press(&mut state, &[ch('1')]),
+        [Effect::Place {
+            key: mobile.clone(),
+            slot: 0
+        }]
+    );
+    press(&mut state, &[key(Key::Enter)]);
+    assert!(press(&mut state, &[key(Key::Escape)]).is_empty());
+    assert_eq!(state.mode, Mode::Normal);
+    // The map of a 4×4 grid fits a narrow pane.
+    state.layout = GridLayout::Grid4x4;
+    press(&mut state, &[key(Key::Enter)]);
+    let (_, text) = frame(&mut state, 22, 24);
+    assert!(text.lines().all(|line| text_width(line) <= 22), "{text}");
+    // Something that is not running has no pane to pick: Enter says so instead.
+    press(&mut state, &[key(Key::Escape), ch('G')]);
+    let failed = state.selected.clone().unwrap();
+    assert_eq!(
+        press(&mut state, &[key(Key::Enter)]),
+        [Effect::Show(failed)]
+    );
+}
+
+#[test]
+fn every_action_names_its_session_by_key() {
+    let mut state = state();
     let first = state.selected.clone().unwrap();
+    // With one pane there is nothing to pick: Enter shows it.
+    state.layout = GridLayout::Single;
     assert_eq!(
         press(&mut state, &[key(Key::Enter)]),
         [Effect::Show(first.clone())]
     );
+    state.layout = GridLayout::Grid2x2;
     assert_eq!(
         press(&mut state, &[ch('3')]),
         [Effect::Place {

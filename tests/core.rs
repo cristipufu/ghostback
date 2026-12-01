@@ -287,21 +287,18 @@ fn malformed_or_end_hooks_cannot_register_a_conversation() {
     assert!(hook_session(Agent::Grok, &json!({}), "a").is_err());
 }
 
-fn terminal_row(id: u128, tty: &str) -> serde_json::Value {
-    json!({"terminal_key": Uuid::from_u128(id), "window_id": "w", "tab_id": "t", "tab_index": 1,
-        "cwd": "/same", "tty": tty, "pid": 12})
+fn terminal_row(id: u128, tty: &str) -> String {
+    // Ghostty writes its IDs in upper case.
+    format!(
+        "{}\t{tty}\n",
+        Uuid::from_u128(id).to_string().to_uppercase()
+    )
 }
 
 #[test]
 fn tty_bridge_matches_correct_terminal_in_same_directory() {
-    let rows = parse_inventory(
-        &json!([
-            terminal_row(1, "/dev/ttys001"),
-            terminal_row(2, "/dev/ttys002")
-        ])
-        .to_string(),
-    )
-    .unwrap();
+    let listing = terminal_row(1, "/dev/ttys001") + &terminal_row(2, "/dev/ttys002");
+    let rows = parse_inventory(&listing).unwrap();
     assert_eq!(match_surface(&rows, "ttys002").unwrap(), Uuid::from_u128(2));
     assert_eq!(
         match_surface(&rows, "/dev/ttys001").unwrap(),
@@ -310,44 +307,29 @@ fn tty_bridge_matches_correct_terminal_in_same_directory() {
     for tty in ["", "??", "ttys999", "/"] {
         assert!(match_surface(&rows, tty).is_err());
     }
+    // Nothing open is an empty listing, and a pane may have no tty yet.
+    assert!(parse_inventory("").unwrap().is_empty());
+    assert_eq!(parse_inventory(&terminal_row(3, "")).unwrap()[0].tty, "");
 }
 
 #[test]
 fn duplicate_or_invalid_terminal_inventory_is_rejected() {
     let valid = terminal_row(1, "/dev/ttys001");
-    for value in [
-        json!(null),
-        json!({}),
-        json!([null]),
-        json!([{}]),
-        json!([valid, valid]),
-        json!([{ "terminal_key": "invalid" }]),
+    for listing in [
+        format!("{valid}{valid}"),
+        "not-an-id\t/dev/ttys001\n".to_owned(),
+        "no separator at all\n".to_owned(),
+        terminal_row(1, "relative"),
+        terminal_row(1, "/dev/tty\u{7}s001"),
     ] {
-        assert!(parse_inventory(&value.to_string()).is_err());
+        assert!(parse_inventory(&listing).is_err(), "{listing:?}");
     }
-    for (key, value) in [
-        ("pid", json!(-1)),
-        ("pid", json!(true)),
-        ("tty", json!(null)),
-        ("tty", json!("relative")),
-    ] {
-        let mut row = valid.clone();
-        row[key] = value;
-        assert!(parse_inventory(&json!([row]).to_string()).is_err());
-    }
-    assert!(parse_inventory("not JSON").is_err());
 }
 
 #[test]
 fn ambiguous_tty_mapping_is_rejected() {
-    let rows = parse_inventory(
-        &json!([
-            terminal_row(1, "/dev/ttys001"),
-            terminal_row(2, "/dev/ttys001")
-        ])
-        .to_string(),
-    )
-    .unwrap();
+    let listing = terminal_row(1, "/dev/ttys001") + &terminal_row(2, "/dev/ttys001");
+    let rows = parse_inventory(&listing).unwrap();
     assert!(match_surface(&rows, "ttys001").is_err());
 }
 

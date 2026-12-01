@@ -226,7 +226,8 @@ function draw(index) {
     }
     if (!focused) veil(px + 1.5, py + 1.5, paneW - 3, paneH - 3);
   });
-  if (frame.key) keycap(frame.key, WINDOW.x + sideWidth - 66, top + height - 100);
+  // Above the rows a form or the placement map can take at the bottom.
+  if (frame.key) keycap(frame.key, WINDOW.x + sideWidth - 66, top + height - 190);
   return canvas.toDataURL("image/png");
 }
 

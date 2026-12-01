@@ -40,17 +40,7 @@ impl RecordingTerminal {
             .iter()
             .map(|(id, tty)| Surface {
                 id: Uuid::from_u128(*id),
-                window_id: "w".into(),
-                tab_id: "t".into(),
-                tab_index: 1,
-                cwd: PathBuf::from("/"),
                 tty: (*tty).into(),
-                pid: 1,
-                window_title: String::new(),
-                tab_title: String::new(),
-                tab_selected: true,
-                title: String::new(),
-                focused: false,
             })
             .collect();
         Arc::new(terminal)

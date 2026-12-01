@@ -63,6 +63,10 @@ the terminal through six operations: list panes, focus one, close one, title
 one, build a grid beside the sidebar, and move a pane's edge. Tests substitute
 a recording implementation.
 
+Listing panes returns each pane's ID and tty and nothing else: the IDs in one
+request, then each tty asked of that exact ID, so a pane that opens or closes
+in between cannot pair an ID with another pane's tty.
+
 A pane ID taken from outside is only ever compared with the IDs the terminal
 reports. Ghostty resolves a reference by the exact text of the ID, in its own
 letter case, so every script finds the pane first and then uses the ID Ghostty

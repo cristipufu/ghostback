@@ -14,7 +14,7 @@ cargo test --locked
 node --test tests/bridges.mjs
 ```
 
-- 201 Rust tests and 2 Node tests pass on macOS. They also pass when run from
+- 202 Rust tests and 2 Node tests pass on macOS. They also pass when run from
   inside a Graveyard coordinator: every test clears the ambient `GRAVEYARD_*`
   variables and uses a temporary state directory.
 - The release executable is about 2.8 MiB, under the 10 MiB budget CI enforces
@@ -123,8 +123,12 @@ itself created.
   every size, hide, show, close both, quit. Nothing was left running.
 - **The sidebar's width.** 34 columns after every one of those steps. Before
   the fix it was 57 columns in most layouts and 27 in single-row ones.
-- **Timing.** From key to pane ready: about 2.6 s for a launch and 2 to 4 s for
-  a change of grid size.
+- **The placement map.** Enter opens it and changes nothing. Moving and
+  pressing Enter trades two panes, and trades them back. A hidden coordinator
+  placed through the map takes the free pane.
+- **Timing.** From key to pane ready: about 1.5 s for a launch and 1 to 1.6 s
+  for a change of grid size. Listing Ghostty's panes was most of the earlier
+  2 to 4 s; it now asks only for each pane's ID and tty.
 
 ## Checked by hand
 

@@ -47,10 +47,13 @@ it is installing. Building acpee from source can take several minutes.
 The grid is the set of panes to the right of the sidebar. `m` cycles its size:
 `1×1`, `1×2`, `2×1`, `2×2`, `3×3`, `4×4`.
 
-- `↵` shows the selected coordinator. If it is already on screen, its pane is
-  focused. If the grid has a free slot, it takes it. If the grid is full, it
-  replaces the last slot and the one that was there keeps running, hidden.
-- `1`–`9` puts it in that slot. Two visible coordinators swap.
+- `↵` opens a small map of the grid. Move with the arrows, or `h` `j` `k` `l`,
+  and press `↵` again to put the coordinator in that pane. The line under the
+  map says what will happen: focus it, trade places, replace what is there, or
+  take a free pane. What is replaced keeps running, hidden. `esc` leaves.
+- In a `1×1` grid there is nothing to pick, so `↵` shows it at once.
+- `1`–`9` puts it in that slot directly. Two visible coordinators swap.
+- `u` shows the next coordinator that needs you, without the map.
 - `h` hides its pane.
 - A slot number at the right of a row means that coordinator is on screen.
 

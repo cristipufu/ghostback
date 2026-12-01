@@ -2,6 +2,18 @@
 
 Each section becomes the notes of that release.
 
+## 0.1.4
+
+**New**
+
+- `↵` on a coordinator opens a small map of the grid. Pick the pane with the arrows and press `↵` again.
+- The line under the map says what will happen: focus it, trade places, replace what is there, or take a free pane.
+
+**Faster**
+
+- Starting a coordinator takes about 1.5 s, down from 2.6 s.
+- Changing the grid takes 1 to 1.6 s, down from 2 to 4 s.
+
 ## 0.1.3
 
 **Fixed**

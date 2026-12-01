@@ -107,6 +107,11 @@ pub enum Mode {
     ConfirmClose(String),
     /// Waiting for `y` before installing acpee for this launch.
     ConfirmInstall(LaunchRequest),
+    /// Choosing a pane on the grid map for this session. `cursor` is a slot.
+    Place {
+        key: String,
+        cursor: usize,
+    },
     Help,
 }
 
@@ -294,6 +299,89 @@ impl AppState {
         newly_waiting
     }
 
+    /// The last slot the map's cursor can reach for `key`. A pane can only be
+    /// added after the last one, so a hidden coordinator reaches the first free
+    /// cell and no further. One that is on screen can only trade places.
+    pub fn place_reach(&self, key: &str) -> usize {
+        let slots = self.snapshot.slots();
+        let cells = self.layout.cells();
+        let last_shown = slots.len().saturating_sub(1);
+        if slots.iter().any(|shown| shown.key == key) {
+            last_shown.min(cells - 1)
+        } else {
+            slots.len().min(cells - 1)
+        }
+    }
+
+    /// Enter on a coordinator: show it, or let the person pick its pane.
+    fn choose_pane(&mut self) -> Option<Effect> {
+        let coordinator = self.selected()?;
+        let key = coordinator.key.clone();
+        // With one pane, or nothing running to place, there is nothing to pick.
+        if self.layout.cells() == 1 || !coordinator.running {
+            return self.effect(Effect::Show(key));
+        }
+        let slots = self.snapshot.slots();
+        let cursor = slots
+            .iter()
+            .position(|shown| shown.key == key)
+            .unwrap_or_else(|| self.place_reach(&key));
+        self.mode = Mode::Place { key, cursor };
+        None
+    }
+
+    fn handle_place(&mut self, key: String, cursor: usize, event: Event) -> Option<Effect> {
+        let (rows, cols) = self.layout.dimensions();
+        let (rows, cols) = (usize::from(rows), usize::from(cols));
+        let reach = self.place_reach(&key);
+        let step = |row: isize, col: isize| -> usize {
+            let (r, c) = (
+                (cursor / cols) as isize + row,
+                (cursor % cols) as isize + col,
+            );
+            if r < 0 || c < 0 || r >= rows as isize || c >= cols as isize {
+                return cursor;
+            }
+            (r as usize * cols + c as usize).min(reach)
+        };
+        let next = match event {
+            Event::Key(Key::Escape | Key::Char('q')) => return None,
+            Event::Key(Key::Ctrl('c')) => {
+                self.quit = true;
+                return None;
+            }
+            Event::Key(Key::Left | Key::Char('h')) => step(0, -1),
+            Event::Key(Key::Right | Key::Char('l')) => step(0, 1),
+            Event::Key(Key::Up | Key::Char('k')) => step(-1, 0),
+            Event::Key(Key::Down | Key::Char('j')) => step(1, 0),
+            Event::Key(Key::Tab) => (cursor + 1) % (reach + 1),
+            Event::Key(Key::Enter) => return self.put_in(key, cursor.min(reach)),
+            Event::Key(Key::Char(digit @ '1'..='9')) => {
+                let slot = usize::from(digit as u8 - b'1');
+                if slot <= reach {
+                    return self.put_in(key, slot);
+                }
+                cursor
+            }
+            _ => cursor,
+        };
+        self.mode = Mode::Place { key, cursor: next };
+        None
+    }
+
+    /// Puts `key` in `slot`, or focuses it when it is already there.
+    fn put_in(&mut self, key: String, slot: usize) -> Option<Effect> {
+        let already = self
+            .snapshot
+            .slots()
+            .iter()
+            .position(|shown| shown.key == key);
+        if already == Some(slot) {
+            return self.effect(Effect::Show(key));
+        }
+        self.effect(Effect::Place { key, slot })
+    }
+
     fn selected_index(&self) -> Option<usize> {
         let key = self.selected.as_deref()?;
         self.visible().iter().position(|c| c.key == key)
@@ -368,6 +456,7 @@ impl AppState {
                     None
                 }
             },
+            Mode::Place { key, cursor } => self.handle_place(key, cursor, event),
             Mode::ConfirmInstall(request) => match event {
                 Event::Key(Key::Char('y' | 'Y')) => self.effect(Effect::InstallThenLaunch(request)),
                 Event::Key(Key::Ctrl('c')) => {
@@ -403,7 +492,7 @@ impl AppState {
                 Key::PageUp => self.move_selection(-5),
                 Key::Home | Key::Char('g') => self.select_edge(false),
                 Key::End | Key::Char('G') => self.select_edge(true),
-                Key::Enter => return selected.and_then(|key| self.effect(Effect::Show(key))),
+                Key::Enter => return self.choose_pane(),
                 Key::Char(digit @ '1'..='9') => {
                     let slot = usize::from(digit as u8 - b'1');
                     if slot >= self.layout.cells() {

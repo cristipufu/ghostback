@@ -61,8 +61,8 @@ Each subagent row ends with the agent it runs in. Select its coordinator to see 
 | Key | What it does |
 | :-- | :-- |
 | <kbd>n</kbd> | New coordinator |
-| <kbd>↵</kbd> | Show it, or focus it |
-| <kbd>1</kbd> – <kbd>9</kbd> | Put it in that grid slot |
+| <kbd>↵</kbd> | Pick its pane on a small map of the grid |
+| <kbd>1</kbd> – <kbd>9</kbd> | Put it in that slot directly |
 | <kbd>h</kbd> | Hide its pane. It keeps running |
 | <kbd>u</kbd> | Next one that needs you |
 | <kbd>m</kbd> | Grid: `1×1` `1×2` `2×1` `2×2` `3×3` `4×4` |

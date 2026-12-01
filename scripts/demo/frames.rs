@@ -393,7 +393,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (8.5, Key::Char('u'), "u"),
         (15.0, Key::Char('j'), "j"),
         (15.6, Key::Char('j'), "j"),
-        (16.6, Key::Enter, "↵"),
+        // Enter opens the map of the grid; a second Enter puts it in that pane.
+        (16.4, Key::Enter, "↵"),
+        (17.5, Key::Enter, "↵"),
         (19.0, Key::Char('u'), "u"),
         (21.0, Key::Char('G'), "G"),
         (21.7, Key::Char('r'), "r"),
@@ -456,6 +458,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         };
                         focus = slot + 1;
+                    }
+                }
+                Effect::Place { key, slot } => {
+                    if let Some(who) = Who::from_key(&key) {
+                        match slots.iter().position(|shown| *shown == who) {
+                            Some(own) => {
+                                let other = slot.min(slots.len() - 1);
+                                slots.swap(own, other);
+                            }
+                            None if slot < slots.len() => slots[slot] = who,
+                            None => slots.push(who),
+                        }
                     }
                 }
                 Effect::Retry(_) => resumed = Some(t),

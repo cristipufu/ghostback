@@ -3,7 +3,7 @@
 //! It is laid out for a narrow pane first. Colour marks status only; everything
 //! else uses the terminal's own foreground, bold and dim.
 
-use super::canvas::{Canvas, Color, Hit, Style, text_width, truncate_start};
+use super::canvas::{Canvas, Color, Hit, Style, text_width, truncate, truncate_start};
 use super::model::{Coordinator, Status};
 use super::state::{AppState, Mode, NewForm};
 use crate::activity;
@@ -17,7 +17,7 @@ const MIN_HEIGHT: u16 = 6;
 
 const HELP: [(&str, &str); 11] = [
     ("j k", "move"),
-    ("↵", "show, or focus"),
+    ("↵", "show: pick its pane"),
     ("1-9", "put in that slot"),
     ("h", "hide the pane"),
     ("x", "close and stop"),
@@ -492,6 +492,7 @@ fn footer(state: &AppState, canvas: &mut Canvas) -> u16 {
             2
         }
         Mode::New(form) => new_form(form, canvas),
+        Mode::Place { key, cursor } => place_map(state, key, *cursor, canvas),
         Mode::Help => {
             canvas.put(1, last, room, "any key closes this", Style::DIM);
             1
@@ -577,6 +578,66 @@ fn new_form(form: &NewForm, canvas: &mut Canvas) -> u16 {
     };
     canvas.put(1, top + 3, room, hint, Style::DIM);
     4
+}
+
+/// A small map of the grid: what is in each pane, where the cursor is, and what
+/// Enter will do there. Returns how many rows it took.
+fn place_map(state: &AppState, key: &str, cursor: usize, canvas: &mut Canvas) -> u16 {
+    let (width, height) = (canvas.width, canvas.height);
+    let (rows, cols) = state.layout.dimensions();
+    let (rows, cols) = (usize::from(rows), usize::from(cols));
+    let slots = state.snapshot.slots();
+    let own = slots.iter().position(|shown| shown.key == key);
+    let reach = state.place_reach(key);
+    let name = state
+        .snapshot
+        .find(key)
+        .map_or("it", |coordinator| coordinator.project.as_str());
+    let used = rows as u16 + 2;
+    let top = height.saturating_sub(used);
+    let room = usize::from(width.saturating_sub(2));
+    canvas.put(
+        1,
+        top,
+        width - 2,
+        &format!("where does {name} go?"),
+        Style::BOLD,
+    );
+    // The cells share the width, with one column between them.
+    let cell = ((room + 1) / cols).saturating_sub(1).max(1);
+    for index in 0..rows * cols {
+        let x = 1 + ((index % cols) * (cell + 1)) as u16;
+        let y = top + 1 + (index / cols) as u16;
+        let (text, style) = match slots.get(index) {
+            Some(shown) if shown.key == key => (shown.project.as_str(), Style::BOLD),
+            Some(shown) => (shown.project.as_str(), Style::PLAIN),
+            None if index <= reach => ("+", Style::DIM),
+            None => ("·", Style::DIM),
+        };
+        if index == cursor {
+            // The whole cell is lit, not just its text.
+            let text = truncate(text, cell);
+            let pad = cell.saturating_sub(text_width(&text));
+            let lit = format!("{text}{}", " ".repeat(pad));
+            canvas.put(x, y, cell as u16, &lit, Style::BOLD.reverse());
+        } else {
+            canvas.put(x, y, cell as u16, text, style);
+        }
+    }
+    let action = match (slots.get(cursor), own) {
+        (Some(shown), _) if shown.key == key => "↵ focus it".to_owned(),
+        (Some(shown), Some(_)) => format!("↵ swap with {}", shown.project),
+        (Some(shown), None) => format!("↵ replace {}", shown.project),
+        (None, _) => "↵ put it here".to_owned(),
+    };
+    let y = top + 1 + rows as u16;
+    let keys = "←↑↓→ esc";
+    let mut left = width - 2;
+    if text_width(&action) + text_width(keys) + 2 <= room {
+        left = canvas.put_right(width - 1, y, 9, keys, Style::DIM) - 2;
+    }
+    canvas.put(1, y, left, &action, Style::PLAIN);
+    used
 }
 
 fn agents_width(from: usize) -> usize {

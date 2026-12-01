@@ -4,7 +4,9 @@
 //! apart, because Ghostty can drop an event that arrives while it is still
 //! laying out the previous split.
 
-use super::applescript::{CLOSE_SCRIPT, FOCUS_SCRIPT, GRID_SCRIPT, RESIZE_SCRIPT, TITLE_SCRIPT};
+use super::applescript::{
+    CLOSE_SCRIPT, FOCUS_SCRIPT, GRID_SCRIPT, INVENTORY_SCRIPT, RESIZE_SCRIPT, TITLE_SCRIPT,
+};
 use super::{Grid, Surface, Terminals, parse_inventory, validate_grid, validate_title};
 use crate::{Error, FaultKind, Result, fault, invalid, process};
 use std::sync::Mutex;
@@ -72,10 +74,7 @@ pub fn automation_fault(message: impl AsRef<str>) -> Error {
 
 impl Terminals for Ghostty {
     fn inventory(&self) -> Result<Vec<Surface>> {
-        let text = self.run(
-            &["-l", "JavaScript", "-e", include_str!("inventory.js")],
-            Duration::from_secs(10),
-        )?;
+        let text = self.run(&["-e", INVENTORY_SCRIPT], Duration::from_secs(10))?;
         parse_inventory(&text)
     }
 
@@ -132,7 +131,7 @@ impl Terminals for Ghostty {
                 None => args.extend([String::new(), String::new(), String::new()]),
             }
         }
-        self.pace(Duration::from_millis(400));
+        self.pace(Duration::from_millis(150));
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = self.run(&refs, Duration::from_secs(20))?;
         Ok(out
