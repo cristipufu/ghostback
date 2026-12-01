@@ -2,6 +2,7 @@
 //! effects are tested in `effects.rs`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use graveyard::acpee::Subagent;
 use graveyard::sessions::Agent;
 use graveyard::ui::canvas::{Canvas, Hit, text_width};
 use graveyard::ui::input::{Event, Key};
@@ -94,6 +95,169 @@ fn movement_stops_at_the_ends_and_jumps_to_them() {
     assert_eq!(state.selected().unwrap().project, "edge-router");
     press(&mut state, &[key(Key::Home)]);
     assert_eq!(state.selected().unwrap().project, "api-gateway");
+}
+
+fn subagent(name: &str, status: &str, tool: Option<&str>, thought: Option<&str>) -> Subagent {
+    Subagent {
+        id: name.into(),
+        coordinator_key: Uuid::from_u128(1).to_string(),
+        name: name.into(),
+        profile_id: "codex".into(),
+        role: "builder".into(),
+        status: status.into(),
+        cwd: "/code".into(),
+        current_tool: tool.map(str::to_owned),
+        last_line: thought.map(str::to_owned),
+        waiting: false,
+        model: None,
+        effort: None,
+    }
+}
+
+fn with_subagents(workers: Vec<Subagent>) -> AppState {
+    let mut coordinator = row(1, "culprit", Status::Working);
+    coordinator.workers = workers;
+    let mut state = AppState::new(PathBuf::from("/"), GridLayout::Single, Agent::Claude);
+    state.apply_snapshot(Snapshot {
+        coordinators: vec![coordinator],
+        notices: Vec::new(),
+    });
+    state
+}
+
+/// The line under the subagent called `name`.
+fn under(text: &str, name: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines
+        .iter()
+        .position(|line| line.contains(&format!("├ {name}")) || line.contains(&format!("└ {name}")))
+        .unwrap_or_else(|| panic!("no row for {name}:\n{text}"));
+    lines[at + 1]
+        .trim()
+        .trim_start_matches('│')
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn the_line_under_a_subagent_says_what_it_is_doing() {
+    let mut state = with_subagents(vec![
+        subagent(
+            "a",
+            "running_turn",
+            Some("cargo test --locked -p culprit"),
+            Some("Planning"),
+        ),
+        subagent("b", "running_turn", None, Some("Reading the journal")),
+        subagent("c", "running_turn", None, None),
+        subagent("d", "idle", None, Some("Done earlier")),
+        subagent("e", "spawning", None, None),
+    ]);
+    // Deselect, so no model line sits between the rows: this is every coordinator's view.
+    let (_, text) = frame(&mut state, 44, 18);
+    // The tool it is running wins, and it has the line to itself.
+    assert_eq!(
+        under(&text, "a"),
+        "cargo test --locked -p culprit",
+        "{text}"
+    );
+    // Between tools, its last thought. With neither, its state in plain
+    // words, never the raw status.
+    assert_eq!(under(&text, "b"), "Reading the journal", "{text}");
+    assert_eq!(under(&text, "c"), "thinking", "{text}");
+    assert_eq!(under(&text, "d"), "idle", "{text}");
+    assert_eq!(under(&text, "e"), "starting", "{text}");
+    assert!(!text.contains("running_turn"), "{text}");
+}
+
+#[test]
+fn a_subagent_name_has_its_line() {
+    let mut state = with_subagents(vec![
+        subagent(
+            "b-0.1-sign-cli-updates",
+            "running_turn",
+            Some("cargo check"),
+            None,
+        ),
+        subagent("b-0.13-query-store-probe", "running_turn", None, None),
+        subagent("b-0.99-a-name-longer-than-the-sidebar", "idle", None, None),
+    ]);
+    let (_, text) = frame(&mut state, 34, 14);
+    let line = |name: &str| {
+        text.lines()
+            .find(|line| line.contains(name))
+            .unwrap_or_else(|| panic!("{name} is cut:\n{text}"))
+            .trim_end()
+            .to_owned()
+    };
+    // A name that fits beside the agent keeps it.
+    assert!(line("b-0.1-sign-cli-updates").ends_with("codex"), "{text}");
+    // A longer one takes the agent's room and is still whole.
+    assert!(
+        !line("b-0.13-query-store-probe").contains("codex"),
+        "{text}"
+    );
+    // Only a name wider than the sidebar is cut.
+    assert!(text.contains("b-0.99-a-name-longer-than-t…"), "{text}");
+    assert!(text.lines().all(|line| text_width(line) <= 34), "{text}");
+}
+
+#[test]
+fn many_subagents_fit_any_pane_height() {
+    let workers: Vec<Subagent> = (0..8)
+        .map(|index| {
+            let mut worker = subagent(
+                &format!("b-0.{index}-a-builder"),
+                "running_turn",
+                Some("cargo test --locked -p culprit"),
+                None,
+            );
+            worker.model = Some("gpt-6.2-astra".into());
+            worker.effort = Some("xhigh".into());
+            worker
+        })
+        .collect();
+    let mut state = with_subagents(workers);
+    // Selected, each subagent takes three lines: 26 lines in all. Every pane
+    // height draws, from one too short for anything to one with room to spare.
+    for height in 1..=40 {
+        for width in [20, 24, 28, 34, 60] {
+            let (_, text) = frame(&mut state, width, height);
+            assert!(
+                text.lines()
+                    .all(|line| text_width(line) <= usize::from(width)),
+                "{width}x{height}:\n{text}"
+            );
+        }
+    }
+    let (_, text) = frame(&mut state, 34, 40);
+    for index in 0..8 {
+        assert!(text.contains(&format!("b-0.{index}-a-builder")), "{text}");
+    }
+    assert_eq!(text.matches("gpt-6.2-astra · xhigh").count(), 8, "{text}");
+    // A short pane shows the top of the list and keeps its footer.
+    let (_, short) = frame(&mut state, 34, 12);
+    assert!(short.contains("b-0.0-a-builder"), "{short}");
+    assert!(!short.contains("b-0.7-a-builder"), "{short}");
+    assert!(short.contains("n new"), "{short}");
+}
+
+#[test]
+fn closing_says_when_subagents_go_with_it() {
+    let mut state = state();
+    // api-gateway has no subagents: the question is the same as ever.
+    press(&mut state, &[ch('x')]);
+    let (_, text) = frame(&mut state, 34, 22);
+    assert!(text.contains("close api-gateway?"), "{text}");
+    assert!(!text.contains("with it"), "{text}");
+    press(&mut state, &[key(Key::Escape)]);
+    // billing has two.
+    press(&mut state, &[ch('j'), ch('x')]);
+    let (_, text) = frame(&mut state, 34, 22);
+    assert!(text.contains("close billing?"), "{text}");
+    assert!(text.contains("its 2 subagents go with it"), "{text}");
+    assert!(text.contains("y stops it"), "{text}");
+    assert!(text.lines().all(|line| text_width(line) <= 34), "{text}");
 }
 
 #[test]
@@ -484,17 +648,20 @@ fn the_sidebar_fits_a_narrow_pane_without_cutting_its_own_text() {
     // The selected row shows its slot number; hidden rows show none.
     assert!(lines[2].starts_with("▌◆ api-gateway"));
     assert!(lines[2].ends_with(" 1"));
-    // Subagents hang under their coordinator, each ending with the agent it runs in.
-    let builder = lines.iter().find(|line| line.contains("├ builder"));
-    assert!(
-        builder.is_some_and(|row| row.trim_end().ends_with("codex")),
-        "{text}"
-    );
-    let reviewer = lines.iter().find(|line| line.contains("└ reviewer"));
-    assert!(
-        reviewer.is_some_and(|row| row.contains("◆ waiting") && row.trim_end().ends_with("claude")),
-        "{text}"
-    );
+    // Subagents hang under their coordinator. The first line is the name and
+    // the agent it runs in; the line under it is what it is doing.
+    let builder = lines
+        .iter()
+        .position(|line| line.contains("├ builder"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(lines[builder].trim_end().ends_with("codex"), "{text}");
+    assert_eq!(lines[builder + 1].trim(), "│ Edit src/auth.rs", "{text}");
+    let reviewer = lines
+        .iter()
+        .position(|line| line.contains("└ reviewer"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(lines[reviewer].trim_end().ends_with("claude"), "{text}");
+    assert_eq!(lines[reviewer + 1].trim(), "◆ waiting", "{text}");
     // What they run with is shown only for the selected coordinator.
     assert!(!text.contains("gpt-5.4"));
 }
@@ -509,12 +676,14 @@ fn the_selected_coordinator_says_what_its_subagents_run_with() {
         .iter()
         .position(|line| line.contains("├ builder"))
         .unwrap();
-    assert!(lines[builder + 1].contains("│ gpt-5.4 · high"), "{text}");
+    assert!(lines[builder + 1].contains("│ Edit src/auth.rs"), "{text}");
+    assert!(lines[builder + 2].contains("│ gpt-5.4 · high"), "{text}");
     let reviewer = lines
         .iter()
         .position(|line| line.contains("└ reviewer"))
         .unwrap();
-    assert_eq!(lines[reviewer + 1].trim(), "Opus 5.5 · max", "{text}");
+    assert_eq!(lines[reviewer + 1].trim(), "◆ waiting", "{text}");
+    assert_eq!(lines[reviewer + 2].trim(), "Opus 5.5 · max", "{text}");
     assert!(lines.iter().all(|line| text_width(line) <= 33), "{text}");
     // A pane too narrow for everything drops the agent and keeps name and state.
     let (_, narrow) = frame(&mut state, 24, 24);

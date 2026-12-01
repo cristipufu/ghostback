@@ -111,9 +111,31 @@ fn wrap(text: &str, width: usize, max_lines: usize) -> Vec<String> {
 enum Line<'a> {
     Title(&'a Coordinator),
     Detail(&'a Coordinator, String),
+    /// A subagent's name. The flag is true for the last one.
     Worker(&'a crate::acpee::Subagent, bool),
-    /// The model and effort of the subagent above it. The flag is true under the last one.
+    /// What the subagent above is doing.
+    WorkerDoing(&'a crate::acpee::Subagent, bool),
+    /// The model and effort of the subagent above.
     WorkerDetail(String, bool),
+}
+
+/// What a subagent is doing, in the most specific words there are: the tool it
+/// is running, else its last thought, else its state in plain words.
+fn worker_doing(worker: &crate::acpee::Subagent) -> String {
+    if let Some(tool) = &worker.current_tool {
+        return tool.clone();
+    }
+    let in_turn = worker.status == "running_turn";
+    if in_turn && let Some(thought) = &worker.last_line {
+        return thought.clone();
+    }
+    match worker.status.as_str() {
+        "running_turn" => "thinking",
+        "awaiting_interrupt" => "waiting",
+        "spawning" => "starting",
+        other => other,
+    }
+    .to_owned()
 }
 
 /// What a subagent runs with, when acpee reported it: `model · effort`.
@@ -150,6 +172,7 @@ fn lines<'a>(visible: &[&'a Coordinator], selected: Option<&str>, width: usize) 
         let last = coordinator.workers.len().saturating_sub(1);
         for (index, worker) in coordinator.workers.iter().enumerate() {
             out.push(Line::Worker(worker, index == last));
+            out.push(Line::WorkerDoing(worker, index == last));
             // The selected coordinator also says what each subagent runs with.
             if selected == Some(coordinator.key.as_str())
                 && let Some(detail) = worker_detail(worker)
@@ -301,28 +324,27 @@ fn body(state: &mut AppState, canvas: &mut Canvas, top: u16, bottom: u16) {
             Line::Worker(worker, last) => {
                 let branch = if *last { "└" } else { "├" };
                 canvas.put(3, y, 1, branch, Style::DIM);
-                // The agent it runs in, at the right edge like a coordinator's.
-                // It is the first thing to go when the pane is narrow.
-                let right = if width >= 28 && worker.profile_id != UNKNOWN_PROFILE {
-                    canvas.put_right(width - 1, y, 9, &worker.profile_id, Style::DIM)
-                } else {
-                    width - 1
-                };
-                let room = right.saturating_sub(6);
-                let used = canvas.put(5, y, room * 3 / 5, &worker.name, Style::PLAIN);
+                // The name has the line. The agent it runs in sits at the
+                // right edge, like a coordinator's, when the whole name fits
+                // beside it.
+                let room = width.saturating_sub(6);
+                let label = text_width(&worker.profile_id) as u16;
+                let beside = text_width(&worker.name) as u16 + 1 + label <= room;
+                if beside && width >= 28 && worker.profile_id != UNKNOWN_PROFILE {
+                    canvas.put_right(width - 1, y, label, &worker.profile_id, Style::DIM);
+                }
+                canvas.put(5, y, room, &worker.name, Style::PLAIN);
+            }
+            Line::WorkerDoing(worker, last) => {
+                if !*last {
+                    canvas.put(3, y, 1, "│", Style::DIM);
+                }
                 let (text, style) = if worker.waiting {
                     ("◆ waiting".to_owned(), Style::fg(Color::YELLOW))
                 } else {
-                    (
-                        worker
-                            .current_tool
-                            .clone()
-                            .unwrap_or_else(|| worker.status.clone()),
-                        Style::DIM,
-                    )
+                    (worker_doing(worker), Style::DIM)
                 };
-                let x = 6 + used;
-                canvas.put(x, y, right.saturating_sub(x + 1), &text, style);
+                canvas.put(5, y, width.saturating_sub(6), &text, style);
             }
             Line::WorkerDetail(text, last) => {
                 if !*last {
@@ -466,19 +488,29 @@ fn footer(state: &AppState, canvas: &mut Canvas) -> u16 {
             1
         }
         Mode::ConfirmClose(key) => {
-            let name = state
-                .snapshot
-                .find(key)
-                .map_or("this session", |coordinator| coordinator.project.as_str());
+            let closing = state.snapshot.find(key);
+            let name = closing.map_or("this session", |coordinator| coordinator.project.as_str());
+            // Its subagents go with it, and so does anything they did not commit.
+            let subagents = closing.map_or(0, |coordinator| coordinator.workers.len());
+            let rows = if subagents == 0 { 2 } else { 3 };
+            let top = height.saturating_sub(rows);
             canvas.put(
                 1,
-                last - 1,
+                top,
                 room,
                 &format!("close {name}?"),
                 Style::fg(Color::RED),
             );
+            if subagents > 0 {
+                let them = if subagents == 1 {
+                    "its subagent goes with it".to_owned()
+                } else {
+                    format!("its {subagents} subagents go with it")
+                };
+                canvas.put(1, top + 1, room, &them, Style::fg(Color::RED));
+            }
             canvas.put(1, last, room, "y stops it   any key keeps it", Style::DIM);
-            2
+            rows
         }
         Mode::ConfirmInstall(_) => {
             canvas.put(

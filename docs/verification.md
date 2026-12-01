@@ -14,7 +14,7 @@ cargo test --locked
 node --test tests/bridges.mjs
 ```
 
-- 202 Rust tests and 2 Node tests pass on macOS. They also pass when run from
+- 207 Rust tests and 2 Node tests pass on macOS. They also pass when run from
   inside a Graveyard coordinator: every test clears the ambient `GRAVEYARD_*`
   variables and uses a temporary state directory.
 - The release executable is about 2.8 MiB, under the 10 MiB budget CI enforces
@@ -137,15 +137,30 @@ itself created.
 - `pgrep -x ghostty` run from inside Ghostty finds nothing, because `pgrep`
   skips its own ancestors. The code no longer uses it.
 
+## Seen on a real coordinator
+
+Observed on the owner's machine, with Claude Code as the coordinator and six
+Codex builders under acpee 0.2.2:
+
+- The coordinator's conversation was captured through its hooks, and its turn
+  state was recorded as working while it was mid-turn.
+- The acpee wiring worked: the coordinator listed profiles, spawned builders in
+  worktrees, dispatched prompts, awaited events and answered a builder's
+  question.
+- Each builder's agent, model and effort came through. What each was doing did
+  not: acpee writes one flat record per subagent, and the sidebar looked for the
+  tool in a nested object. Fixed, with a test that uses the record as it was
+  printed.
+- Upgrading acpee from 0.2.1 to 0.2.2 while the coordinator ran broke nothing.
+
 ## Not verified
 
 None of these was run:
 
-- A real agent of each kind as a coordinator: hook capture, the turn state
-  Claude Code's hooks report, resume after a reboot, and the acpee wiring. The
-  runs above use a stand-in that calls no hook.
-- A subagent's model and effort from a live acpee worker. The record shape was
-  taken from acpee 0.2.1's source and its own tests.
+- Resume after a crash or a reboot with a real agent, and coordinators other
+  than Claude Code.
+- That the sidebar shows a coordinator as waiting when Claude Code stops for a
+  permission prompt or ends its turn.
 - That Ghostty shows the notification Graveyard asks for when a coordinator
   starts waiting.
 - First-time setup on a real account, the LaunchAgent starting under launchd,

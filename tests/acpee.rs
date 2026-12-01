@@ -62,6 +62,57 @@ fn status_json_becomes_sidebar_workers() {
     assert_eq!(reported[0].current_tool.as_deref(), Some("Edit"));
 }
 
+/// A record exactly as `acpee status` 0.2.2 prints it for a live Codex builder:
+/// flat, with what the subagent is doing beside its identity.
+const LIVE: &str = r#"{"timed_out":false,"seq":1796136837757849,"agents":[
+  {"id":"agt_81ba62463c1f4c4eb888640bf8d8a531","name":"b-0.1-sign-cli-updates","profile_id":"codex",
+   "role":"builder","group_id":"grp_p0","worktree_of":null,"workspace_mode":"git_worktree",
+   "repo_root":"/code/culprit","cwd":"/state/worktrees/agt_81ba62463c1f4c4eb888640bf8d8a531",
+   "worktree_branch":"acpee/agt_81ba62463c1f4c4eb888640bf8d8a531",
+   "acp_session_id":"01a23221-7c89-7240-81e8-817422000000","model":"gpt-6.2-astra","effort":"xhigh",
+   "created_at_epoch_ms":1796137383361,"status":"running_turn",
+   "last_thought":"**Implementing mjs test**",
+   "last_assistant_line":"ner. The CLI regression test i",
+   "current_tool_title":"cargo test --locked -p culprit","plan_summary":null,"pending_interrupt":null},
+  {"id":"agt_d42ef5ecc9ba4f5f96380674f52db502","name":"b-0.2-run-read-only","profile_id":"codex",
+   "role":"builder","status":"running_turn","cwd":"/state/worktrees/agt_d42e",
+   "last_thought":"**Selecting formatting strategy**","last_assistant_line":"a fourth. The journal has",
+   "current_tool_title":null,"plan_summary":null,"pending_interrupt":null},
+  {"id":"agt_27e49a698a9a4c1c900512c5cacc9112","name":"b-0.13-query-store-probe","profile_id":"codex",
+   "role":"builder","status":"idle","cwd":"/state/worktrees/agt_27e4",
+   "last_thought":null,"last_assistant_line":null,"current_tool_title":null,"pending_interrupt":null}
+],"tasks":[],"pending_interrupts":[]}"#;
+
+#[test]
+fn what_a_subagent_is_doing_is_read_from_the_flat_record() {
+    let workers = parse_status(LIVE, "k");
+    assert_eq!(workers.len(), 3);
+    // The tool it is running, as acpee titles it.
+    assert_eq!(
+        workers[0].current_tool.as_deref(),
+        Some("cargo test --locked -p culprit")
+    );
+    assert_eq!(
+        (workers[0].model.as_deref(), workers[0].effort.as_deref()),
+        (Some("gpt-6.2-astra"), Some("xhigh"))
+    );
+    // Between tools, its last thought, without the emphasis marks around it.
+    assert_eq!(workers[1].current_tool, None);
+    assert_eq!(
+        workers[1].last_line.as_deref(),
+        Some("Selecting formatting strategy")
+    );
+    // Nothing to say yet: only its state.
+    assert_eq!(
+        (
+            workers[2].current_tool.as_deref(),
+            workers[2].last_line.as_deref()
+        ),
+        (None, None)
+    );
+    assert_eq!(workers[2].status, "idle");
+}
+
 #[test]
 fn version_line_accepts_the_compatible_range() {
     assert!(accepted_version("acpee 0.1.1\n"));

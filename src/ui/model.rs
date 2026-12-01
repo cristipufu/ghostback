@@ -184,6 +184,12 @@ fn project_name(cwd: &Path) -> String {
         .unwrap_or_else(|| cwd.to_string_lossy().into_owned())
 }
 
+/// Programs an agent keeps around for itself. They are not a tool it is running.
+/// Claude Code restarts `caffeinate` every few minutes to keep the Mac awake.
+fn is_helper(name: &str) -> bool {
+    matches!(name, "caffeinate" | "acpee")
+}
+
 /// The newest command an agent started after its own startup helpers.
 fn running_tool(agent: &native::Process, children: &HashMap<u32, Vec<u32>>) -> Option<String> {
     let cutoff = agent.started_us.saturating_add(HELPER_WINDOW_US);
@@ -207,7 +213,8 @@ fn running_tool(agent: &native::Process, children: &HashMap<u32, Vec<u32>>) -> O
         } else {
             Some(child.name.clone())
         };
-        if let Some(name) = named.filter(|name| !name.is_empty() && name != &agent.name)
+        if let Some(name) =
+            named.filter(|name| !name.is_empty() && name != &agent.name && !is_helper(name))
             && newest.as_ref().is_none_or(|(at, _)| child.started_us > *at)
         {
             newest = Some((child.started_us, name));

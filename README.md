@@ -54,7 +54,7 @@ Tell the coordinator what you want:
   <sub>"Audit this repo for security holes. Ask Claude, Codex and Grok separately, then merge what they find."</sub>
 - **Many repos.** One coordinator per project, all in one list. <kbd>u</kbd> jumps to the next one that needs you.
 
-Each subagent row ends with the agent it runs in. Select its coordinator to see the model and effort.
+Under each subagent is what it is doing right now. Select its coordinator to see the model and effort.
 
 ## Keys
 

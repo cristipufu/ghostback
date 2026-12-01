@@ -2,6 +2,18 @@
 
 Each section becomes the notes of that release.
 
+## 0.1.5
+
+**Fixed**
+
+- Each subagent says what it is doing, on its own line under its name: the command it is running, or its last thought. It used to say only "running".
+- Subagent names are no longer cut short. The name has the whole line.
+- A coordinator no longer reads "running caffeinate". That is Claude Code keeping the Mac awake, not a tool.
+
+**Changed**
+
+- Closing a coordinator that has subagents says how many go with it. Their worktrees are deleted; what they committed stays on its branch.
+
 ## 0.1.4
 
 **New**

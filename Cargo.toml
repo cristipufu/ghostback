@@ -1,6 +1,6 @@
 [package]
 name = "graveyard"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 description = "A Ghostty sidebar for coordinating coding agents: detachable sessions, live status, and exact resume."
 license = "MIT"

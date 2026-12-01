@@ -261,7 +261,7 @@ fn print_once(store: &Store, options: &Options, out: &mut impl Write) -> Result<
         .snapshot
         .coordinators
         .iter()
-        .map(|coordinator| 2 + coordinator.workers.len())
+        .map(|coordinator| 4 + 3 * coordinator.workers.len())
         .sum::<usize>();
     let mut canvas = Canvas::new(width, (rows + 4).clamp(8, 200) as u16);
     render::render(&mut state, &mut canvas);

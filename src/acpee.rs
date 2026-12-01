@@ -318,9 +318,19 @@ fn subagent_from_card(card: &Value, coordinator_key: &str) -> Option<Subagent> {
     if id.is_empty() {
         return None;
     }
+    // acpee writes one flat record per subagent. Older shapes nested the
+    // activity, so both places are read.
     let activity = card.get("activity");
-    let last_line = text_field(activity, "last_assistant_line")
-        .or_else(|| text_field(activity, "last_thought"))
+    let doing = |name: &str| {
+        text_field(activity, name)
+            .or_else(|| text_field(Some(agent), name))
+            .or_else(|| text_field(Some(card), name))
+    };
+    // A thought is a short title; the assistant line is the tail of a sentence.
+    let last_line = doing("last_thought")
+        .or_else(|| doing("last_assistant_line"))
+        .map(|line| plain(&line))
+        .filter(|line| !line.is_empty())
         .map(|line| truncate_chars(&line, PREVIEW_CHARS));
     let field = |name: &str, fallback: &str| {
         agent
@@ -338,8 +348,7 @@ fn subagent_from_card(card: &Value, coordinator_key: &str) -> Option<Subagent> {
         role: field("role", "worker"),
         status: status.to_owned(),
         cwd: field("cwd", ""),
-        current_tool: text_field(activity, "current_tool_title")
-            .map(|tool| truncate_chars(&tool, 80)),
+        current_tool: doing("current_tool_title").map(|tool| truncate_chars(&tool, 80)),
         last_line,
         waiting: card
             .get("pending_interrupt")
@@ -347,6 +356,15 @@ fn subagent_from_card(card: &Value, coordinator_key: &str) -> Option<Subagent> {
         model: text_field(Some(agent), "model").map(|model| truncate_chars(&model, 40)),
         effort: text_field(Some(agent), "effort").map(|effort| truncate_chars(&effort, 20)),
     })
+}
+
+/// Text without the emphasis marks a model puts around a title.
+fn plain(text: &str) -> String {
+    text.trim()
+        .trim_matches(|ch| matches!(ch, '*' | '_' | '`' | '#'))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn text_field(activity: Option<&Value>, name: &str) -> Option<String> {

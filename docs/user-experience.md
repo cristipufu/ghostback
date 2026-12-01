@@ -30,9 +30,12 @@ agent you used last.
 
 The coordinator opens in a pane to the right of the sidebar. It is a normal
 interactive session of that agent, with the acpee MCP available in that session
-only. Its subagents are headless; they appear as indented rows under it, with
-the tool each is running and, at the end of the row, the agent it runs in. A
-subagent that needs an answer shows `◆ waiting`. Answer it in the coordinator.
+only. Its subagents are headless; they appear indented under it, two lines
+each. The first line is the subagent's name, with the agent it runs in at the
+right edge when the whole name fits beside it. The second line says what it is
+doing: the tool it is running, or between tools its last thought, or
+`thinking`. A subagent that needs an answer shows `◆ waiting` there. Answer it
+in the coordinator.
 
 Select a coordinator to also see the model and effort of each subagent, on a
 dim line under it. That needs acpee 0.2.1 or newer; with an older one you see
@@ -88,7 +91,10 @@ not guess.
 
 ## Close a coordinator
 
-`x` asks first, and only `y` confirms. Closing asks its acpee daemon to stop,
+`x` asks first, and only `y` confirms. When the coordinator has subagents, the
+question says how many go with it: their worktrees are deleted, so anything a
+subagent did not commit is lost. What it committed stays on its branch in the
+repository. Closing asks its acpee daemon to stop,
 stops the agent and everything else started in that session, closes its pane,
 and removes its private directory. A process that ignores the hangup is ended
 after a few seconds. The conversation is retired and will not be resumed.
