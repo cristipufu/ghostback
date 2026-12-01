@@ -1,0 +1,230 @@
+<!doctype html>
+<!-- Draws one frame of the README animation: a terminal window holding the
+     sidebar and a grid of agent panes. `record.mjs` calls setup() and draw(). -->
+<meta charset="utf-8">
+<title>Graveyard demo</title>
+<style>
+  html, body { margin: 0; background: #0d1117; }
+  canvas { display: block; }
+</style>
+<canvas id="frame" width="1600" height="900"></canvas>
+<script>
+// Catppuccin Mocha, as a terminal theme: the sidebar draws with the terminal's
+// own sixteen colours, so this is what it looks like under that theme.
+const THEME = {
+  backdrop: "#0d1117",
+  background: "#1e1e2e",
+  foreground: "#cdd6f4",
+  cursor: "#f5e0dc",
+  chrome: "#181825",
+  line: "#313244",
+  title: "#a6adc8",
+  ansi: ["#45475a", "#f38ba8", "#a6e3a1", "#f9e2af", "#89b4fa", "#f5c2e7", "#94e2d5", "#bac2de",
+         "#585b70", "#f38ba8", "#a6e3a1", "#f9e2af", "#89b4fa", "#f5c2e7", "#94e2d5", "#a6adc8"],
+};
+const FONT = '"JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", Menlo, monospace';
+const FONT_SIZE = 20, CW = 12, CH = 26, BASELINE = 20;
+const WINDOW = { x: 20, y: 16, w: 1560, h: 866, radius: 14, bar: 44 };
+/// How much of the background shows through a pane that does not have focus.
+const UNFOCUSED = 0.22;
+
+const canvas = document.getElementById("frame");
+const ctx = canvas.getContext("2d");
+let DATA = null;
+
+function mix(a, b, share) {
+  const part = (hex, at) => parseInt(hex.slice(at, at + 2), 16);
+  const blend = at => Math.round(part(a, at) * (1 - share) + part(b, at) * share);
+  return `rgb(${blend(1)}, ${blend(3)}, ${blend(5)})`;
+}
+
+/// One line of terminal text with SGR colours, as cells.
+function cells(line) {
+  const out = [];
+  let style = { fg: null, bold: false, dim: false, reverse: false };
+  for (let i = 0; i < line.length;) {
+    if (line[i] === "\x1b" && line[i + 1] === "[") {
+      const end = line.indexOf("m", i);
+      for (const code of line.slice(i + 2, end).split(";").map(Number)) {
+        if (code === 0) style = { fg: null, bold: false, dim: false, reverse: false };
+        else if (code === 1) style = { ...style, bold: true };
+        else if (code === 2) style = { ...style, dim: true };
+        else if (code === 7) style = { ...style, reverse: true };
+        else if (code >= 30 && code <= 37) style = { ...style, fg: code - 30 };
+        else if (code >= 90 && code <= 97) style = { ...style, fg: code - 82 };
+      }
+      i = end + 1;
+      continue;
+    }
+    const ch = String.fromCodePoint(line.codePointAt(i));
+    out.push({ ch, ...style });
+    i += ch.length;
+  }
+  return out;
+}
+
+function stroke(color, width, path) {
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width;
+  ctx.lineCap = "butt";
+  ctx.beginPath();
+  path();
+  ctx.stroke();
+}
+
+function fill(color, path) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  path();
+  ctx.fill();
+}
+
+/// Shapes a terminal draws itself instead of taking from the font, so they are
+/// crisp and exactly cell-sized: braille, blocks, box lines and the marks.
+function shape(ch, x, y, color) {
+  const code = ch.codePointAt(0);
+  const mx = x + CW / 2, my = y + CH / 2;
+  if (code >= 0x2800 && code <= 0x28ff) {
+    const bits = code - 0x2800;
+    const dots = [[0, 0], [0, 1], [0, 2], [1, 0], [1, 1], [1, 2], [0, 3], [1, 3]];
+    dots.forEach(([column, row], bit) => {
+      if (bits & (1 << bit)) {
+        fill(color, () => ctx.arc(x + CW * (0.28 + 0.44 * column), y + CH * (0.24 + 0.175 * row), 1.75, 0, 7));
+      }
+    });
+    return true;
+  }
+  const line = 1.6, r = 5;
+  switch (ch) {
+    case "▌": fill(color, () => ctx.rect(x, y, CW / 2, CH)); return true;
+    case "▕": fill(color, () => ctx.rect(x + CW - 2, y, 2, CH)); return true;
+    case "─": stroke(color, line, () => { ctx.moveTo(x, my); ctx.lineTo(x + CW, my); }); return true;
+    case "│": stroke(color, line, () => { ctx.moveTo(mx, y); ctx.lineTo(mx, y + CH); }); return true;
+    case "├": stroke(color, line, () => { ctx.moveTo(mx, y); ctx.lineTo(mx, y + CH); ctx.moveTo(mx, my); ctx.lineTo(x + CW, my); }); return true;
+    case "└": stroke(color, line, () => { ctx.moveTo(mx, y); ctx.lineTo(mx, my); ctx.lineTo(x + CW, my); }); return true;
+    case "╭": stroke(color, line, () => { ctx.moveTo(x + CW, my); ctx.arcTo(mx, my, mx, y + CH, r); ctx.lineTo(mx, y + CH); }); return true;
+    case "╮": stroke(color, line, () => { ctx.moveTo(x, my); ctx.arcTo(mx, my, mx, y + CH, r); ctx.lineTo(mx, y + CH); }); return true;
+    case "╰": stroke(color, line, () => { ctx.moveTo(mx, y); ctx.arcTo(mx, my, x + CW, my, r); ctx.lineTo(x + CW, my); }); return true;
+    case "╯": stroke(color, line, () => { ctx.moveTo(mx, y); ctx.arcTo(mx, my, x, my, r); ctx.lineTo(x, my); }); return true;
+    case "◆": fill(color, () => { ctx.moveTo(mx, my - 6.5); ctx.lineTo(mx + 5.5, my); ctx.lineTo(mx, my + 6.5); ctx.lineTo(mx - 5.5, my); ctx.closePath(); }); return true;
+    case "▲": fill(color, () => { ctx.moveTo(mx, my - 5.5); ctx.lineTo(mx + 5.5, my + 5); ctx.lineTo(mx - 5.5, my + 5); ctx.closePath(); }); return true;
+    case "●": fill(color, () => ctx.arc(mx, my, 4.2, 0, 7)); return true;
+    case "•": fill(color, () => ctx.arc(mx, my, 2.8, 0, 7)); return true;
+    case "·": fill(color, () => ctx.arc(mx, my, 1.7, 0, 7)); return true;
+    case "○": stroke(color, 1.5, () => ctx.arc(mx, my, 4, 0, 7)); return true;
+  }
+  return false;
+}
+
+/// A grid of text at (x, y), clipped to `cols` by `rows`.
+function terminal(x, y, cols, rows, lines) {
+  ctx.textBaseline = "alphabetic";
+  ctx.textAlign = "center";
+  lines.slice(0, rows).forEach((line, row) => {
+    cells(line).slice(0, cols).forEach((cell, col) => {
+      const cx = x + col * CW, cy = y + row * CH;
+      let color = cell.fg === null ? THEME.foreground : THEME.ansi[cell.fg];
+      if (cell.dim) color = mix(color, THEME.background, 0.5);
+      if (cell.reverse) {
+        fill(color, () => ctx.rect(cx, cy, CW, CH));
+        color = THEME.background;
+      }
+      if (cell.ch === " " || shape(cell.ch, cx, cy, color)) return;
+      ctx.font = `${cell.bold ? 700 : 400} ${FONT_SIZE}px ${FONT}`;
+      ctx.fillStyle = color;
+      ctx.fillText(cell.ch, cx + CW / 2, cy + BASELINE);
+    });
+  });
+}
+
+function veil(x, y, w, h) {
+  ctx.globalAlpha = UNFOCUSED;
+  fill(THEME.background, () => ctx.rect(x, y, w, h));
+  ctx.globalAlpha = 1;
+}
+
+function chrome() {
+  const { x, y, w, h, radius, bar } = WINDOW;
+  fill(THEME.backdrop, () => ctx.rect(0, 0, canvas.width, canvas.height));
+  ctx.save();
+  ctx.shadowColor = "rgba(0, 0, 0, 0.55)";
+  ctx.shadowBlur = 28;
+  ctx.shadowOffsetY = 8;
+  fill(THEME.background, () => ctx.roundRect(x, y, w, h, radius));
+  ctx.restore();
+  ctx.save();
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, radius);
+  ctx.clip();
+  fill(THEME.chrome, () => ctx.rect(x, y, w, bar));
+  ctx.restore();
+  stroke(THEME.line, 1, () => { ctx.moveTo(x, y + bar + 0.5); ctx.lineTo(x + w, y + bar + 0.5); });
+  ["#ff5f57", "#febc2e", "#28c840"].forEach((color, index) => {
+    fill(color, () => ctx.arc(x + 26 + index * 22, y + bar / 2, 6.5, 0, 7));
+  });
+  ctx.font = '500 15px -apple-system, "SF Pro Text", "Helvetica Neue", sans-serif';
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = THEME.title;
+  ctx.fillText("graveyard", x + w / 2, y + bar / 2 + 1);
+  stroke(THEME.line, 1, () => ctx.roundRect(x + 0.5, y + 0.5, w - 1, h - 1, radius));
+}
+
+function keycap(key, x, y) {
+  const shown = Math.max(0, 1 - Math.max(0, key.age - 0.45) / 0.45);
+  ctx.globalAlpha = shown;
+  fill("#313244", () => ctx.roundRect(x, y, 46, 46, 9));
+  stroke("#585b70", 1.5, () => ctx.roundRect(x, y, 46, 46, 9));
+  ctx.font = `700 22px ${FONT}`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = THEME.foreground;
+  ctx.fillText(key.label, x + 23, y + 24);
+  ctx.globalAlpha = 1;
+}
+
+function draw(index) {
+  const frame = DATA.frames[index];
+  const [sideCols, sideRows] = DATA.sidebar;
+  const [paneCols, paneRows] = DATA.pane;
+  const seconds = index / DATA.fps;
+  chrome();
+  const top = WINDOW.y + WINDOW.bar + 1;
+  const height = WINDOW.h - WINDOW.bar - 1;
+  const sideWidth = sideCols * CW + 20;
+  const sideTop = top + Math.floor((height - sideRows * CH) / 2);
+  terminal(WINDOW.x + 10, sideTop, sideCols, sideRows, frame.sidebar);
+  if (frame.focus !== 0) veil(WINDOW.x + 1, top, sideWidth - 1, height - 1);
+  const gridX = WINDOW.x + sideWidth;
+  const gridW = WINDOW.w - sideWidth;
+  stroke(THEME.line, 1.5, () => { ctx.moveTo(gridX, top); ctx.lineTo(gridX, top + height); });
+  const paneW = gridW / 2, paneH = height / 2;
+  stroke(THEME.line, 1.5, () => {
+    ctx.moveTo(gridX + paneW, top); ctx.lineTo(gridX + paneW, top + height);
+    ctx.moveTo(gridX, top + paneH); ctx.lineTo(gridX + gridW, top + paneH);
+  });
+  frame.panes.forEach((pane, slot) => {
+    const px = gridX + (slot % 2) * paneW, py = top + Math.floor(slot / 2) * paneH;
+    const tx = Math.round(px + (paneW - paneCols * CW) / 2);
+    const ty = Math.round(py + (paneH - paneRows * CH) / 2);
+    terminal(tx, ty, paneCols, paneRows, pane.lines);
+    const focused = frame.focus === slot + 1;
+    if (focused && (seconds * 1000) % 1000 < 600) {
+      fill(THEME.cursor, () => ctx.rect(tx + pane.cursor[1] * CW, ty + pane.cursor[0] * CH + 2, CW, CH - 4));
+    }
+    if (!focused) veil(px + 1.5, py + 1.5, paneW - 3, paneH - 3);
+  });
+  if (frame.key) keycap(frame.key, WINDOW.x + sideWidth - 66, top + height - 100);
+  return canvas.toDataURL("image/png");
+}
+
+async function setup(data) {
+  DATA = data;
+  await Promise.all([400, 700].map(weight => document.fonts.load(`${weight} ${FONT_SIZE}px ${FONT}`)));
+  return {
+    frames: data.frames.length,
+    font: ["JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", "Menlo"]
+      .find(name => document.fonts.check(`${FONT_SIZE}px "${name}"`)) ?? "monospace",
+  };
+}
+</script>
