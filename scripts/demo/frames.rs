@@ -22,6 +22,9 @@ const SIDEBAR_COLS: u16 = 33;
 const SIDEBAR_ROWS: u16 = 31;
 const PANE_COLS: usize = 46;
 const PANE_ROWS: usize = 15;
+/// The frame the social card shows, and how many rows of sidebar fit on it.
+const CARD_FRAME: usize = 8 * FPS;
+const CARD_ROWS: u16 = 20;
 /// The sidebar advances its spinner this often.
 const SPINNER_STEP: f64 = 0.12;
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -366,8 +369,8 @@ fn pane(who: Who, t: f64, tick: usize, resumed: Option<f64>) -> Value {
 }
 
 /// Splits one full frame from the renderer into its rows, keeping their styles.
-fn rows(frame: &str) -> Vec<String> {
-    (1..=SIDEBAR_ROWS)
+fn rows(frame: &str, count: u16) -> Vec<String> {
+    (1..=count)
         .map(|row| {
             let marker = format!("\x1b[{row};1H\x1b[K");
             let Some(start) = frame.find(&marker) else {
@@ -410,6 +413,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut landing: Option<(f64, Effect)> = None;
     let mut pressed: Option<(f64, &str)> = None;
     let mut frames = Vec::new();
+    let mut card = Vec::new();
     let step = 1.0 / FPS as f64;
     for frame in 0..FPS * SECONDS {
         let t = frame as f64 * step;
@@ -459,6 +463,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             state.apply_snapshot(fleet(t, &slots, resumed));
         }
+        if frame == CARD_FRAME {
+            // The still for the social card: the same moment in a shorter pane.
+            // Drawing it must not move the list for the frames that follow.
+            let scroll = state.scroll;
+            let mut short = Canvas::new(SIDEBAR_COLS, CARD_ROWS);
+            render::render(&mut state, &mut short);
+            card = rows(&short.render_diff(None), CARD_ROWS);
+            state.scroll = scroll;
+        }
         let mut canvas = Canvas::new(SIDEBAR_COLS, SIDEBAR_ROWS);
         render::render(&mut state, &mut canvas);
         let panes: Vec<Value> = slots
@@ -466,7 +479,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|who| pane(*who, t, state.tick, resumed))
             .collect();
         frames.push(json!({
-            "sidebar": rows(&canvas.render_diff(None)),
+            "sidebar": rows(&canvas.render_diff(None), SIDEBAR_ROWS),
             "panes": panes,
             "focus": focus,
             "key": pressed
@@ -480,6 +493,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "fps": FPS,
             "sidebar": [SIDEBAR_COLS, SIDEBAR_ROWS],
             "pane": [PANE_COLS, PANE_ROWS],
+            "card": card,
             "frames": frames,
         }),
     )?;

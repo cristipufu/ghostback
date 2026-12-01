@@ -7,10 +7,11 @@
 // (render.html), and has ffmpeg assemble docs/assets/demo.gif.
 // Needs Node 22 or newer, Google Chrome, ffmpeg and cargo. No packages.
 // CHROME overrides the browser path. A frame number as the first argument
-// writes that one frame as a PNG in the temporary directory instead.
+// writes that one frame as a PNG in the temporary directory instead, and
+// `card` writes the social preview image, docs/assets/social.png.
 
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -19,7 +20,8 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "../..");
 const output = path.join(root, "docs/assets/demo.gif");
 const chromePath = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-const only = process.argv[2] === undefined ? null : Number(process.argv[2]);
+const wantsCard = process.argv[2] === "card";
+const only = process.argv[2] === undefined || wantsCard ? null : Number(process.argv[2]);
 
 const data = JSON.parse(execFileSync(
   "cargo", ["run", "--quiet", "--locked", "--example", "demo_frames"],
@@ -80,7 +82,14 @@ try {
 
   const png = async index => Buffer.from((await evaluate(`draw(${index})`)).split(",")[1], "base64");
   await mkdir(path.dirname(output), { recursive: true });
-  if (only !== null) {
+  if (wantsCard) {
+    // The logo is drawn light on the card's dark background.
+    const logo = (await readFile(path.join(root, "docs/assets/logo.svg"), "utf8")).replaceAll("#7d8590", "#e6edf3");
+    const url = `data:image/svg+xml;base64,${Buffer.from(logo).toString("base64")}`;
+    const social = path.join(root, "docs/assets/social.png");
+    await writeFile(social, Buffer.from((await evaluate(`card(${JSON.stringify(url)})`)).split(",")[1], "base64"));
+    console.log(social);
+  } else if (only !== null) {
     const still = path.join(tmpdir(), `graveyard-demo-${only}.png`);
     await writeFile(still, await png(only));
     console.log(still);

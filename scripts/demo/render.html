@@ -143,9 +143,15 @@ function veil(x, y, w, h) {
   ctx.globalAlpha = 1;
 }
 
-function chrome() {
-  const { x, y, w, h, radius, bar } = WINDOW;
-  fill(THEME.backdrop, () => ctx.rect(0, 0, canvas.width, canvas.height));
+function size(width, height) {
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+}
+
+/// A terminal window: shadow, body, title bar with its three lights, border.
+function frameWindow({ x, y, w, h, radius, bar }, title) {
   ctx.save();
   ctx.shadowColor = "rgba(0, 0, 0, 0.55)";
   ctx.shadowBlur = 28;
@@ -166,8 +172,14 @@ function chrome() {
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.fillStyle = THEME.title;
-  ctx.fillText("graveyard", x + w / 2, y + bar / 2 + 1);
+  ctx.fillText(title, x + w / 2, y + bar / 2 + 1);
   stroke(THEME.line, 1, () => ctx.roundRect(x + 0.5, y + 0.5, w - 1, h - 1, radius));
+}
+
+function chrome() {
+  size(1600, 900);
+  fill(THEME.backdrop, () => ctx.rect(0, 0, canvas.width, canvas.height));
+  frameWindow(WINDOW, "graveyard");
 }
 
 function keycap(key, x, y) {
@@ -215,6 +227,45 @@ function draw(index) {
     if (!focused) veil(px + 1.5, py + 1.5, paneW - 3, paneH - 3);
   });
   if (frame.key) keycap(frame.key, WINDOW.x + sideWidth - 66, top + height - 100);
+  return canvas.toDataURL("image/png");
+}
+
+/// The social card, 1280 by 640: the name and what it is on the left, the
+/// sidebar itself on the right. `logo` is the logo file as a data URL.
+async function card(logo) {
+  size(1280, 640);
+  fill(THEME.backdrop, () => ctx.rect(0, 0, 1280, 640));
+  const [cols] = DATA.sidebar;
+  const rows = DATA.card.length;
+  const box = { w: cols * CW + 36, h: 38 + rows * CH + 16, radius: 14, bar: 38 };
+  box.x = 1280 - 64 - box.w;
+  box.y = Math.round((640 - box.h) / 2);
+  const glow = ctx.createRadialGradient(box.x + box.w / 2, 320, 40, box.x + box.w / 2, 320, 560);
+  glow.addColorStop(0, "rgba(99, 102, 241, 0.20)");
+  glow.addColorStop(1, "rgba(99, 102, 241, 0)");
+  fill(glow, () => ctx.rect(0, 0, 1280, 640));
+  frameWindow(box, "graveyard");
+  terminal(box.x + 18, box.y + box.bar + 9, cols, rows, DATA.card);
+
+  const image = new Image();
+  image.src = logo;
+  await image.decode();
+  const scale = 2.3, left = 72;
+  ctx.drawImage(image, left - 8 * scale, 118, image.naturalWidth * scale, image.naturalHeight * scale);
+  ctx.textAlign = "left";
+  ctx.textBaseline = "alphabetic";
+  ctx.font = '600 41px -apple-system, "SF Pro Display", "Helvetica Neue", sans-serif';
+  ctx.fillStyle = "#e6edf3";
+  ctx.fillText("Run a crew of coding agents", left, 338);
+  ctx.fillText("from one Ghostty sidebar.", left, 390);
+  ctx.font = `400 22px ${FONT}`;
+  ctx.fillStyle = "#d29922";
+  ctx.fillText("$", left, 462);
+  ctx.fillStyle = "#9198a1";
+  ctx.fillText("brew install cristipufu/tap/graveyard", left + 27, 462);
+  ctx.font = `400 18px ${FONT}`;
+  ctx.fillStyle = "#6e7681";
+  ctx.fillText("claude · codex · agy · opencode · grok", left, 520);
   return canvas.toDataURL("image/png");
 }
 

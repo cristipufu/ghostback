@@ -32,6 +32,10 @@ renderer and state machine, `render.html` draws each frame as a terminal
 window, and ffmpeg assembles them. Run it again when the sidebar changes. It
 needs Google Chrome and ffmpeg, and uses JetBrains Mono when it is installed.
 
+`node scripts/demo/record.mjs card` writes `docs/assets/social.png`, the
+repository's social preview image, from the same session. Upload it again in
+the repository settings after regenerating it.
+
 ## Tests
 
 - Use a temporary state directory and a temporary home. `tests/common` has a
