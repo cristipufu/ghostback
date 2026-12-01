@@ -3,12 +3,13 @@
 ## Open the sidebar
 
 ```sh
-cargo build --release --locked
-./target/release/graveyard
+brew install cristipufu/tap/graveyard
+graveyard
 ```
 
 Run `graveyard` in a Ghostty tab on macOS. That pane becomes the sidebar.
-Outside Ghostty it says so and exits.
+Outside Ghostty it says so and exits. A source build works the same way:
+`cargo build --release --locked`, then `./target/release/graveyard`.
 
 The first run lists the files setup will create or modify and asks before it
 changes them. If you decline, the sidebar still opens; conversations are not

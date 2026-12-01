@@ -15,9 +15,22 @@ node --test tests/bridges.mjs
 sh scripts/package.sh
 ```
 
-Node is used only for the OpenCode bridge tests. The Graveyard executable has
-no runtime dependency. Keep `Cargo.lock` current. CI rejects a release
-executable over 10 MiB.
+Node is used only for the OpenCode bridge tests and the README animation. The
+Graveyard executable has no runtime dependency. Keep `Cargo.lock` current. CI
+rejects a release executable over 10 MiB.
+
+## The README animation
+
+`docs/assets/demo.gif` is generated, not recorded:
+
+```sh
+node scripts/demo/record.mjs
+```
+
+`scripts/demo/frames.rs` plays a scripted session through the real sidebar
+renderer and state machine, `render.html` draws each frame as a terminal
+window, and ffmpeg assembles them. Run it again when the sidebar changes. It
+needs Google Chrome and ffmpeg, and uses JetBrains Mono when it is installed.
 
 ## Tests
 

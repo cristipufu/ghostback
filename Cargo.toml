@@ -9,6 +9,11 @@ repository = "https://github.com/cristipufu/graveyard"
 keywords = ["ghostty", "claude", "codex", "agents", "tui"]
 categories = ["command-line-utilities", "development-tools"]
 
+# Generates the frames of the README animation from the real sidebar renderer.
+[[example]]
+name = "demo_frames"
+path = "scripts/demo/frames.rs"
+
 [dependencies]
 clap = { version = "4.6.10", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
