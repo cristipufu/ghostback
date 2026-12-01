@@ -76,7 +76,14 @@ test("reporter orders observations, deduplicates, and survives failed child laun
     assert.deepEqual(rows.map(r => r.session_id), ["ses_A", "ses_B"]);
     assert.equal(rows[0].owner_pid, process.pid);
     assert.ok(BigInt(rows[0].observed_ns) < BigInt(rows[1].observed_ns));
-    // Returning to the previous selection while another hook runs must still be delivered.
+    // The helper has written its row before the reporter learns that it exited.
+    // Wait for that, so the next two selections are not folded into one.
+    const idleStart = Date.now();
+    while (report.busy() && Date.now() - idleStart < 5000) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.equal(report.busy(), false);
+    // Returning to the previous selection after a delivery must still be delivered.
     report.send({ session_id: "ses_A" });
     report.send({ session_id: "ses_B" });
     const secondStart = Date.now();

@@ -61,6 +61,8 @@ function reporter(agent) {
   }
   return {
     send,
+    // True while an observation is being delivered or is waiting to be.
+    busy: () => running || Boolean(pending),
     stop() {
       stopped = true;
       pending = undefined;
