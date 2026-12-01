@@ -1,0 +1,86 @@
+{
+  "agents": [
+    {
+      "id": "agt_93eab419ea3d4fd8acae560f3bd05255",
+      "name": "b-clean",
+      "profile_id": "grok",
+      "role": "builder",
+      "status": "idle",
+      "workspace_mode": "git_worktree",
+      "repo_root": "/fixture/repo",
+      "cwd": "/fixture/state/worktrees/agt_93eab419ea3d4fd8acae560f3bd05255",
+      "worktree_branch": "acpee/agt_93eab419ea3d4fd8acae560f3bd05255",
+      "uncommitted_files": 0,
+      "unmerged_commits": 0,
+      "removes": "worktree",
+      "deletes_branch": true,
+      "removed": true,
+      "branch_deleted": true,
+      "error": null
+    },
+    {
+      "id": "agt_7e1f7491293845f58c46fc9ddcb6ec5e",
+      "name": "b-dirty",
+      "profile_id": "grok",
+      "role": "builder",
+      "status": "idle",
+      "workspace_mode": "git_worktree",
+      "repo_root": "/fixture/repo",
+      "cwd": "/fixture/state/worktrees/agt_7e1f7491293845f58c46fc9ddcb6ec5e",
+      "worktree_branch": "acpee/agt_7e1f7491293845f58c46fc9ddcb6ec5e",
+      "uncommitted_files": 2,
+      "unmerged_commits": 0,
+      "removes": "worktree",
+      "deletes_branch": true,
+      "removed": true,
+      "branch_deleted": true,
+      "error": null
+    },
+    {
+      "id": "agt_ae56009267b94b109abadcada062d114",
+      "name": "b-committed",
+      "profile_id": "grok",
+      "role": "builder",
+      "status": "idle",
+      "workspace_mode": "git_worktree",
+      "repo_root": "/fixture/repo",
+      "cwd": "/fixture/state/worktrees/agt_ae56009267b94b109abadcada062d114",
+      "worktree_branch": "acpee/agt_ae56009267b94b109abadcada062d114",
+      "uncommitted_files": 0,
+      "unmerged_commits": 1,
+      "removes": "worktree",
+      "deletes_branch": false,
+      "removed": true,
+      "branch_deleted": false,
+      "error": null
+    },
+    {
+      "id": "agt_fc7873cd82a54ac7a4f4b68c01566f2d",
+      "name": "r-dirty",
+      "profile_id": "grok",
+      "role": "reviewer",
+      "status": "idle",
+      "workspace_mode": "shared",
+      "repo_root": "/fixture/repo",
+      "cwd": "/fixture/state/worktrees/agt_7e1f7491293845f58c46fc9ddcb6ec5e",
+      "worktree_branch": "acpee/agt_7e1f7491293845f58c46fc9ddcb6ec5e",
+      "uncommitted_files": 2,
+      "unmerged_commits": 0,
+      "removes": "nothing",
+      "deletes_branch": false,
+      "removed": false,
+      "branch_deleted": false,
+      "error": null
+    }
+  ],
+  "orphans": [],
+  "totals": {
+    "agents": 4,
+    "with_uncommitted": 2,
+    "with_unmerged": 1
+  },
+  "kept_branches": [
+    "acpee/agt_ae56009267b94b109abadcada062d114"
+  ],
+  "daemon_stopped": true
+}

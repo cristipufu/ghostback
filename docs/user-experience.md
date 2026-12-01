@@ -92,16 +92,31 @@ not guess.
 ## Close a coordinator
 
 `x` asks first, and only `y` confirms. When the coordinator has subagents, the
-question says how many go with it: their worktrees are deleted, so anything a
-subagent did not commit is lost. What it committed stays on its branch in the
-repository. Closing asks its acpee daemon to stop,
-stops the agent and everything else started in that session, closes its pane,
-and removes its private directory. A process that ignores the hangup is ended
-after a few seconds. The conversation is retired and will not be resumed.
+question says how many go with it, and then what acpee found in their
+worktrees: how many hold work nobody committed, or `nothing uncommitted`. That
+line appears a moment after the question, because acpee looks at every worktree
+to answer it. If acpee cannot say, the line is left out.
 
-The acpee daemon is signalled only when the recorded pid is an `acpee` process
-for that coordinator. If it is not, the session still closes, the message says
-acpee was left running, and the directory is kept.
+Closing stops the agent and everything else started in that session, closes
+its pane, and then asks acpee to tear down what it made. acpee stops the
+subagents, removes their worktrees through git, and stops its daemon. A
+subagent's uncommitted changes go with its worktree. What it committed stays on
+its branch in the repository, and the message says how many branches were
+kept. Removing large worktrees can take minutes; the footer says `closing`
+until it is done. A process that ignores the hangup is ended after a few
+seconds. The conversation is retired and will not be resumed.
+
+Graveyard deletes the coordinator's private directory only after acpee reports
+that nothing of its own is left in it. When acpee keeps a worktree, for example
+one a subagent moved to another branch, the session still closes, the message
+names what was kept and why, and the directory stays:
+`coordinators/<session>` in Graveyard's state directory.
+
+Teardown needs acpee 0.3.0 or newer. With an older one, the question says only
+how many subagents go, the daemon is stopped by its recorded pid, and the
+directory is deleted with the worktrees in it. That pid is signalled only when
+it is an `acpee` process for that coordinator. A daemon that was started before
+acpee was upgraded is stopped the same way and then torn down.
 
 ## After a crash or a reboot
 

@@ -238,6 +238,8 @@ pub struct Options {
 enum Message {
     Snapshot(Snapshot),
     Outcome(Outcome),
+    /// What acpee said closing this coordinator would discard.
+    Preview(String, Option<crate::acpee::Teardown>),
 }
 
 struct Job {
@@ -292,6 +294,8 @@ pub fn run(
     let (jobs, job_queue) = mpsc::channel::<Job>();
     let (refresh, refresh_requests) = mpsc::channel::<()>();
     let mut pending_jobs = 0usize;
+    // Asks acpee what a close would discard, off the worker and the interface.
+    let mut previewer: Option<(Arc<Context>, mpsc::Sender<Message>)> = None;
 
     if options.demo {
         state.apply_snapshot(demo::snapshot());
@@ -302,6 +306,7 @@ pub fn run(
             terminals,
             native::own_tty(),
         ));
+        previewer = Some((Arc::clone(&context), messages.clone()));
         let worker = Arc::clone(&context);
         let outcomes = messages.clone();
         let nudge = refresh.clone();
@@ -397,6 +402,7 @@ pub fn run(
                     let waiting = state.apply_snapshot(snapshot);
                     notify(&mut io::stdout().lock(), &waiting);
                 }
+                Message::Preview(key, answer) => state.answer_preview(&key, answer),
                 Message::Outcome(outcome) => {
                     pending_jobs = pending_jobs.saturating_sub(1);
                     if pending_jobs == 0 {
@@ -536,6 +542,23 @@ pub fn run(
                     effect: Some(effect),
                     layout: before.1,
                 });
+            }
+            if let Some(key) = state.preview_request.take() {
+                match &previewer {
+                    // It reads every worktree, which is slow on a busy machine,
+                    // so it has a thread of its own: the question is already on
+                    // screen and `y` must not wait behind it.
+                    Some((context, answers)) => {
+                        let (context, answers) = (Arc::clone(context), answers.clone());
+                        std::thread::spawn(move || {
+                            let answer = effects::preview(&context, &key);
+                            if answers.send(Message::Preview(key, answer)).is_ok() {
+                                wake();
+                            }
+                        });
+                    }
+                    None => state.preview = None,
+                }
             }
             if before != (state.last_agent, state.layout) {
                 save_preferences(&store.directory, &state);

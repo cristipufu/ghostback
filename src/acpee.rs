@@ -2,8 +2,14 @@
 //!
 //! Graveyard does not link the supervisor crate and never speaks to its daemon
 //! over the network. One coordinator owns one state directory and one daemon.
-//! This module finds a compatible binary, reads `acpee status`, and stops a
-//! daemon only after the running process is confirmed to be that daemon.
+//! This module finds a compatible binary, reads `acpee status`, and asks acpee
+//! to tear down what it made when the coordinator is over.
+//!
+//! acpee creates the subagents, their worktrees and their branches, so acpee
+//! removes them: `acpee teardown`, from 0.3.0. Graveyard deletes the directory
+//! only after acpee reports that nothing of its own is left there. With an
+//! older acpee, or a daemon that one started, the daemon is stopped by its
+//! recorded pid instead, after the process is confirmed to be that daemon.
 
 use crate::{Result, files, invalid, native, process};
 use serde_json::Value;
@@ -20,6 +26,20 @@ const STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Homebrew builds acpee from source on some Macs, which takes minutes.
 const BREW_TIMEOUT: Duration = Duration::from_secs(900);
 const PREVIEW_CHARS: usize = 180;
+/// The first `acpee` that can tear its own state down.
+const TEARDOWN_VERSION: (u64, u64, u64) = (0, 3, 0);
+/// Reading the version decides how a coordinator is closed, so it gets longer
+/// than a status read does on a busy machine.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+/// A preview only reads, for a question that is on screen. It is given up on quickly.
+const PREVIEW_TIMEOUT: Duration = Duration::from_secs(20);
+/// A teardown stops workers and deletes whole worktrees. That can take minutes.
+const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(900);
+/// How long a daemon that was asked to stop is given to exit.
+const DAEMON_EXIT: Duration = Duration::from_secs(5);
+/// Held while one Graveyard process tears a coordinator down, so the sidebar
+/// and the watcher never do it at once.
+const TEARDOWN_LOCK: &str = "teardown.lock";
 
 static RESOLVED: Mutex<Option<PathBuf>> = Mutex::new(None);
 
@@ -262,10 +282,259 @@ pub fn parse_status(body: &str, coordinator_key: &str) -> Vec<Subagent> {
         .collect()
 }
 
-/// Asks a coordinator's daemon to stop. The recorded pid is signalled only while
-/// it is an `acpee` process whose arguments name this coordinator's directory.
-/// A missing directory or daemon is not an error. A mismatch is reported and the
-/// process is left running.
+/// What `acpee teardown` reported, reduced to what Graveyard acts on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Teardown {
+    /// Workspaces acpee removes: the worktrees and clones it created.
+    pub workspaces: usize,
+    /// How many of them hold changes that were never committed.
+    pub uncommitted: usize,
+    /// How many of them could not be inspected.
+    pub unchecked: usize,
+    /// Branches that stay in the repository because they have commits.
+    pub kept_branches: Vec<String>,
+    /// The report's own error: acpee could not do the teardown as a whole.
+    pub failure: Option<String>,
+    /// What acpee left in place, one line per agent or workspace, with why.
+    pub kept: Vec<String>,
+    /// False when acpee refused before it looked at anything.
+    pub started: bool,
+}
+
+/// How a coordinator's acpee state was left once it was retired.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Retired {
+    /// Nothing acpee owns is left, so the coordinator's directory can be deleted.
+    pub removable: bool,
+    /// Another Graveyard process is tearing this coordinator down right now.
+    pub busy: bool,
+    /// Branches acpee kept in the repository because they have commits.
+    pub kept_branches: Vec<String>,
+    /// What was kept or went wrong, when something did.
+    pub problem: Option<String>,
+}
+
+/// Reads one `acpee teardown` report, from a dry run or a real one. `None` for
+/// text that is not a report.
+pub fn parse_teardown(body: &str) -> Option<Teardown> {
+    let value: Value = serde_json::from_str(body.trim()).ok()?;
+    let object = value.as_object()?;
+    if !object.contains_key("agents") && !object.contains_key("error") {
+        return None;
+    }
+    let rows: Vec<&Value> = ["agents", "orphans"]
+        .iter()
+        .filter_map(|list| value.get(list).and_then(Value::as_array))
+        .flatten()
+        .collect();
+    let text = |row: &Value, name: &str| {
+        row.get(name)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let mut report = Teardown::default();
+    report.failure = text(&value, "error");
+    report.started = report.failure.is_none() || !rows.is_empty();
+    // A reviewer works in its builder's worktree, so two rows can name one
+    // workspace. It is counted once, with the most that is known about it.
+    let mut workspaces: Vec<(String, Option<u64>)> = Vec::new();
+    for row in rows {
+        let id = text(row, "id").unwrap_or_default();
+        if let Some(error) = text(row, "error") {
+            let who = text(row, "name").unwrap_or_else(|| id.clone());
+            // The category acpee puts in front adds nothing in a narrow pane.
+            let error = error.strip_prefix("workspace error: ").unwrap_or(&error);
+            report.kept.push(format!("{who}: {error}"));
+        }
+        if text(row, "removes").is_none_or(|removes| removes == "nothing") {
+            continue;
+        }
+        let place = text(row, "cwd").unwrap_or(id);
+        let dirty = row.get("uncommitted_files").and_then(Value::as_u64);
+        match workspaces.iter_mut().find(|(known, _)| *known == place) {
+            Some((_, seen)) => *seen = (*seen).max(dirty),
+            None => workspaces.push((place, dirty)),
+        }
+    }
+    report.workspaces = workspaces.len();
+    report.uncommitted = workspaces
+        .iter()
+        .filter(|(_, dirty)| dirty.is_some_and(|files| files > 0))
+        .count();
+    report.unchecked = workspaces
+        .iter()
+        .filter(|(_, dirty)| dirty.is_none())
+        .count();
+    report.kept_branches = value
+        .get("kept_branches")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|branch| branch.as_str().map(str::to_owned))
+        .collect();
+    Some(report)
+}
+
+/// Runs `acpee teardown` for one coordinator and reads its report. acpee
+/// prints the report and exits with a failure when any part of it failed, so
+/// the exit status is not an error here: the report says what happened.
+fn teardown(binary: &Path, coordinator_dir: &Path, dry_run: bool) -> Result<Teardown> {
+    let program = binary
+        .to_str()
+        .ok_or_else(|| invalid("acpee path is not valid UTF-8"))?;
+    let dir = coordinator_dir.to_string_lossy();
+    let mut args = vec!["--state-dir", dir.as_ref(), "teardown"];
+    let limit = if dry_run {
+        args.push("--dry-run");
+        PREVIEW_TIMEOUT
+    } else {
+        TEARDOWN_TIMEOUT
+    };
+    let done = process::finished_group(program, &args, &[], limit)?;
+    parse_teardown(&done.stdout).ok_or_else(|| {
+        let said = done.stderr.lines().next().unwrap_or("").trim();
+        invalid(format!(
+            "acpee teardown printed no report ({}){}{}",
+            done.status,
+            if said.is_empty() { "" } else { ": " },
+            truncate_chars(said, 160)
+        ))
+    })
+}
+
+/// True when this `acpee` is known to be older than `teardown`. One whose
+/// version cannot be read is asked to tear down anyway.
+fn predates_teardown(binary: &Path) -> bool {
+    binary
+        .to_str()
+        .and_then(|program| process::output(program, &["--version"], VERSION_TIMEOUT).ok())
+        .and_then(|text| parsed_version(&text))
+        .is_some_and(|version| version < TEARDOWN_VERSION)
+}
+
+/// What closing this coordinator would discard. `None` when acpee cannot say:
+/// it is missing, older than `teardown`, or its daemon was started by an older
+/// one. Nothing is changed.
+pub fn preview(coordinator_dir: &Path) -> Option<Teardown> {
+    preview_with(&find()?, coordinator_dir)
+}
+
+/// [`preview`], with the `acpee` to ask.
+pub fn preview_with(binary: &Path, coordinator_dir: &Path) -> Option<Teardown> {
+    if !coordinator_dir.is_dir() || predates_teardown(binary) {
+        return None;
+    }
+    teardown(binary, coordinator_dir, true)
+        .ok()
+        .filter(|report| report.started)
+}
+
+/// Ends everything acpee runs for a coordinator that is over: its subagents,
+/// the worktrees acpee made for them, and its daemon. The caller deletes the
+/// coordinator's directory only when the answer says it is removable.
+pub fn retire(coordinator_dir: &Path) -> Retired {
+    retire_with(find().as_deref(), coordinator_dir)
+}
+
+/// [`retire`], with the `acpee` to ask, if there is one.
+pub fn retire_with(binary: Option<&Path>, coordinator_dir: &Path) -> Retired {
+    if !coordinator_dir.is_dir() {
+        return Retired {
+            removable: true,
+            ..Retired::default()
+        };
+    }
+    let _lock = match files::Lock::acquire(&coordinator_dir.join(TEARDOWN_LOCK)) {
+        Ok(lock) => lock,
+        Err(error) if crate::is_fault(&error, crate::FaultKind::Busy) => {
+            return Retired {
+                busy: true,
+                ..Retired::default()
+            };
+        }
+        Err(error) => return Retired::kept(error),
+    };
+    let Some(binary) = binary.filter(|binary| !predates_teardown(binary)) else {
+        // No acpee that can tear down. Stop the daemon; its worktrees go with
+        // the directory, as they always did.
+        return match stop_daemon(coordinator_dir) {
+            Ok(()) => Retired {
+                removable: true,
+                ..Retired::default()
+            },
+            Err(error) => Retired::kept(format!("acpee was not stopped: {error}")),
+        };
+    };
+    let mut outcome = teardown(binary, coordinator_dir, false);
+    if matches!(&outcome, Ok(report) if !report.started) && stop_daemon(coordinator_dir).is_ok() {
+        // acpee refused before it touched anything. That is a daemon started
+        // by an older acpee, which cannot tear down. With it stopped, the
+        // same command works on the state it left.
+        outcome = teardown(binary, coordinator_dir, false);
+    }
+    match outcome {
+        Ok(report) if report.clean() => Retired {
+            removable: true,
+            kept_branches: report.kept_branches,
+            ..Retired::default()
+        },
+        Ok(report) => Retired {
+            problem: Some(report.problem()),
+            kept_branches: report.kept_branches,
+            ..Retired::default()
+        },
+        Err(error) => {
+            // No report at all. Whatever happened, the subagents must not keep
+            // running; what is on disk stays for the person to look at.
+            let _ = stop_daemon(coordinator_dir);
+            Retired::kept(error)
+        }
+    }
+}
+
+impl Retired {
+    fn kept(problem: impl std::fmt::Display) -> Self {
+        Self {
+            problem: Some(problem.to_string()),
+            ..Self::default()
+        }
+    }
+}
+
+impl Teardown {
+    /// True when acpee did all of it and left nothing of its own behind.
+    pub fn clean(&self) -> bool {
+        self.failure.is_none() && self.kept.is_empty()
+    }
+
+    /// What went wrong, in one line that still reads when it is cut short:
+    /// what acpee kept comes first, then how many more, then its own error.
+    fn problem(&self) -> String {
+        match (self.kept.first(), &self.failure) {
+            (Some(first), _) => {
+                let first = truncate_chars(first, 160);
+                match self.kept.len() {
+                    1 => format!("acpee kept {first}"),
+                    count => format!("acpee kept {first} (and {} more)", count - 1),
+                }
+            }
+            (None, Some(failure)) => {
+                format!(
+                    "acpee could not tear down: {}",
+                    truncate_chars(failure, 160)
+                )
+            }
+            (None, None) => String::new(),
+        }
+    }
+}
+
+/// Asks a coordinator's daemon to stop, for an acpee that cannot tear down or
+/// a daemon started by one. The recorded pid is signalled only while it is an
+/// `acpee` process whose arguments name this coordinator's directory, and is
+/// then given a moment to exit. A missing directory or daemon is not an error.
+/// A mismatch is reported and the process is left running.
 pub fn stop_daemon(coordinator_dir: &Path) -> Result<()> {
     let info = coordinator_dir.join("daemon.json");
     let Ok(meta) = fs::symlink_metadata(&info) else {
@@ -293,7 +562,14 @@ pub fn stop_daemon(coordinator_dir: &Path) -> Result<()> {
         )));
     }
     #[cfg(unix)]
-    native::signal(&daemon.key(), libc::SIGTERM);
+    {
+        let key = daemon.key();
+        native::signal(&key, libc::SIGTERM);
+        let asked = std::time::Instant::now();
+        while native::alive(&key) && asked.elapsed() < DAEMON_EXIT {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
     Ok(())
 }
 

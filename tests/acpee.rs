@@ -195,3 +195,263 @@ fn stop_refuses_a_pid_that_is_not_the_daemon_and_keeps_the_record() {
     assert!(dir.join("daemon.json").is_file());
     assert!(coordinator_dir(root.path(), "../escape").is_err());
 }
+
+// The four reports below are what acpee 0.3.0 printed for real subagents in a
+// throwaway repository, with the temporary paths replaced.
+const DRY_RUN: &str = include_str!("data/acpee/dry-run.json");
+const TEARDOWN: &str = include_str!("data/acpee/teardown.json");
+const TEARDOWN_KEPT: &str = include_str!("data/acpee/teardown-kept.json");
+const REFUSED: &str = include_str!("data/acpee/refused.json");
+const EMPTY: &str = r#"{"agents":[],"orphans":[],"totals":{"agents":0,"with_uncommitted":0,"with_unmerged":0},"kept_branches":[],"daemon_stopped":false}"#;
+
+#[test]
+fn a_teardown_report_counts_workspaces_not_agents() {
+    use graveyard::acpee::parse_teardown;
+    // Three builders and a reviewer that works in one builder's worktree. One
+    // worktree has two uncommitted files; acpee's own total counts it twice,
+    // once for each agent in it.
+    let dry = parse_teardown(DRY_RUN).unwrap();
+    assert_eq!(
+        (dry.workspaces, dry.uncommitted, dry.unchecked),
+        (3, 1, 0),
+        "{dry:?}"
+    );
+    assert!(dry.started && dry.clean());
+    // The builder that committed keeps its branch.
+    assert_eq!(dry.kept_branches.len(), 1);
+    assert!(dry.kept_branches[0].starts_with("acpee/agt_"));
+    // The real run says the same about what it removed.
+    let real = parse_teardown(TEARDOWN).unwrap();
+    assert_eq!((real.workspaces, real.uncommitted), (3, 1));
+    assert!(real.started && real.clean());
+    assert_eq!(real.kept_branches, dry.kept_branches);
+    // Nothing to tear down is a report too.
+    let empty = parse_teardown(EMPTY).unwrap();
+    assert_eq!(
+        empty,
+        graveyard::acpee::Teardown {
+            started: true,
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
+fn a_teardown_report_names_what_acpee_kept_and_why() {
+    use graveyard::acpee::parse_teardown;
+    // One worktree had been switched to another branch. acpee removed the
+    // others, kept that one and said so.
+    let kept = parse_teardown(TEARDOWN_KEPT).unwrap();
+    assert!(kept.started);
+    assert_eq!(
+        kept.kept,
+        [
+            "b-switched: owned worktree has switched branches or detached HEAD; preserve it for inspection"
+        ]
+    );
+    assert_eq!(kept.failure, None);
+    assert!(!kept.clean());
+    // A daemon started by an older acpee refuses before it looks at anything.
+    let refused = parse_teardown(REFUSED).unwrap();
+    assert!(!refused.started);
+    assert_eq!(refused.workspaces, 0);
+    assert!(refused.kept.is_empty() && !refused.clean());
+    assert!(
+        refused
+            .failure
+            .as_deref()
+            .unwrap()
+            .contains("must support teardown"),
+        "{refused:?}"
+    );
+    // A workspace acpee could not inspect is not called clean.
+    let unknown = parse_teardown(
+        r#"{"agents":[{"id":"a","name":"b","cwd":"/w/a","removes":"worktree","uncommitted_files":null,"error":null}],"orphans":[
+            {"id":"o","cwd":"/w/o","removes":"worktree","uncommitted_files":4,"error":null}],"kept_branches":[]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        (unknown.workspaces, unknown.uncommitted, unknown.unchecked),
+        (2, 1, 1)
+    );
+    // Anything else is not a report.
+    for text in ["", "acpee 0.3.0", "[]", "{}", r#"{"daemon":"stopped"}"#] {
+        assert!(parse_teardown(text).is_none(), "{text}");
+    }
+}
+
+/// A stand-in `acpee` that prints canned replies, one per `teardown` call, and
+/// counts the calls. `replies` are `(exit status, standard output)`.
+#[cfg(unix)]
+struct FakeAcpee {
+    root: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl FakeAcpee {
+    fn new(version: &str, replies: &[(i32, &str)]) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        for (index, (status, body)) in replies.iter().enumerate() {
+            std::fs::write(root.path().join(format!("reply-{index}")), body).unwrap();
+            std::fs::write(
+                root.path().join(format!("status-{index}")),
+                status.to_string(),
+            )
+            .unwrap();
+        }
+        let here = root.path().display();
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'acpee {version}'; exit 0; fi\n\
+             n=$(cat '{here}/calls' 2>/dev/null || echo 0)\necho $((n + 1)) > '{here}/calls'\n\
+             echo \"$*\" >> '{here}/args'\n\
+             [ -f '{here}/reply-'$n ] || {{ echo 'no reply left' >&2; exit 9; }}\n\
+             cat '{here}/reply-'$n\nexit \"$(cat '{here}/status-'$n)\"\n"
+        );
+        let path = root.path().join("acpee");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self { root }
+    }
+
+    fn path(&self) -> std::path::PathBuf {
+        self.root.path().join("acpee")
+    }
+
+    fn calls(&self) -> Vec<String> {
+        std::fs::read_to_string(self.root.path().join("args"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn retiring_asks_acpee_to_tear_down_and_reports_what_it_kept() {
+    use graveyard::acpee::retire_with;
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("coordinator");
+    std::fs::create_dir(&dir).unwrap();
+
+    // Everything acpee made is gone: the directory can go too.
+    let acpee = FakeAcpee::new("0.3.0", &[(0, TEARDOWN)]);
+    let retired = retire_with(Some(&acpee.path()), &dir);
+    assert!(retired.removable && !retired.busy, "{retired:?}");
+    assert_eq!(retired.problem, None);
+    assert_eq!(retired.kept_branches.len(), 1);
+    assert_eq!(
+        acpee.calls(),
+        [format!("--state-dir {} teardown", dir.display())]
+    );
+
+    // acpee kept a worktree: the directory stays and the reason is passed on.
+    let acpee = FakeAcpee::new("0.3.0", &[(1, TEARDOWN_KEPT)]);
+    let retired = retire_with(Some(&acpee.path()), &dir);
+    assert!(!retired.removable, "{retired:?}");
+    // The line leads with what was kept, so it still reads when a narrow
+    // sidebar cuts it short.
+    assert_eq!(
+        retired.problem.as_deref(),
+        Some(
+            "acpee kept b-switched: owned worktree has switched branches or detached HEAD; preserve it for inspection"
+        )
+    );
+    assert_eq!(acpee.calls().len(), 1);
+
+    // No report at all: nothing is assumed, so nothing is deleted.
+    let acpee = FakeAcpee::new("0.3.0", &[(3, "not json")]);
+    let retired = retire_with(Some(&acpee.path()), &dir);
+    assert!(!retired.removable, "{retired:?}");
+    assert!(retired.problem.unwrap().contains("printed no report"));
+
+    // A directory that is already gone needs nothing, and is not made again.
+    let acpee = FakeAcpee::new("0.3.0", &[(0, TEARDOWN)]);
+    let gone = home.path().join("gone");
+    assert!(retire_with(Some(&acpee.path()), &gone).removable);
+    assert!(acpee.calls().is_empty() && !gone.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_daemon_from_an_older_acpee_is_stopped_then_torn_down() {
+    use graveyard::acpee::{preview_with, retire_with};
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("coordinator");
+    std::fs::create_dir(&dir).unwrap();
+
+    // The running daemon cannot tear down. With it stopped, the same command
+    // works on the state it left, so it is asked a second time.
+    let acpee = FakeAcpee::new("0.3.0", &[(1, REFUSED), (0, TEARDOWN)]);
+    let retired = retire_with(Some(&acpee.path()), &dir);
+    assert!(retired.removable, "{retired:?}");
+    assert_eq!(acpee.calls().len(), 2);
+
+    // Still refused: the directory stays and the refusal is passed on.
+    let acpee = FakeAcpee::new("0.3.0", &[(1, REFUSED), (1, REFUSED)]);
+    let retired = retire_with(Some(&acpee.path()), &dir);
+    assert!(!retired.removable, "{retired:?}");
+    let problem = retired.problem.unwrap();
+    assert!(
+        problem.starts_with("acpee could not tear down: "),
+        "{problem}"
+    );
+    assert!(problem.contains("must support teardown"), "{problem}");
+    assert_eq!(acpee.calls().len(), 2);
+
+    // An acpee older than teardown is never asked for one. Its daemon is
+    // stopped and the directory goes, worktrees included, as it always did.
+    let acpee = FakeAcpee::new("0.2.3", &[(0, TEARDOWN)]);
+    let retired = retire_with(Some(&acpee.path()), &dir);
+    assert!(
+        retired.removable && retired.problem.is_none(),
+        "{retired:?}"
+    );
+    assert!(acpee.calls().is_empty());
+    assert!(preview_with(&acpee.path(), &dir).is_none());
+    assert!(acpee.calls().is_empty());
+    // The same without any acpee.
+    assert!(retire_with(None, &dir).removable);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_preview_changes_nothing_and_admits_what_it_cannot_know() {
+    use graveyard::acpee::preview_with;
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("coordinator");
+    std::fs::create_dir(&dir).unwrap();
+    let acpee = FakeAcpee::new("0.3.0", &[(0, DRY_RUN), (1, REFUSED), (2, "")]);
+    let preview = preview_with(&acpee.path(), &dir).unwrap();
+    assert_eq!((preview.workspaces, preview.uncommitted), (3, 1));
+    assert_eq!(
+        acpee.calls(),
+        [format!("--state-dir {} teardown --dry-run", dir.display())]
+    );
+    // A refusal and a failure are both "cannot say", never "nothing to lose".
+    assert!(preview_with(&acpee.path(), &dir).is_none());
+    assert!(preview_with(&acpee.path(), &dir).is_none());
+    // Only the directory it was given, and nothing in it, was touched.
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    assert!(preview_with(&acpee.path(), &home.path().join("gone")).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn one_coordinator_is_torn_down_by_one_process_at_a_time() {
+    use graveyard::acpee::retire_with;
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("coordinator");
+    std::fs::create_dir(&dir).unwrap();
+    let acpee = FakeAcpee::new("0.3.0", &[(0, TEARDOWN)]);
+    // The sidebar is tearing it down. The watcher is told to come back later
+    // and acpee is not run a second time.
+    let held = graveyard::files::Lock::acquire(&dir.join("teardown.lock")).unwrap();
+    let retired = retire_with(Some(&acpee.path()), &dir);
+    assert!(retired.busy && !retired.removable, "{retired:?}");
+    assert!(acpee.calls().is_empty());
+    drop(held);
+    assert!(retire_with(Some(&acpee.path()), &dir).removable);
+    assert_eq!(acpee.calls().len(), 1);
+}

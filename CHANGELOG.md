@@ -2,6 +2,21 @@
 
 Each section becomes the notes of that release.
 
+## 0.1.6
+
+**New**
+
+- The close question says what would be lost: how many subagents have uncommitted work, or `nothing uncommitted`. Needs acpee 0.3.0.
+
+**Changed**
+
+- Closing a coordinator lets acpee clean up after itself. It stops the subagents and removes their worktrees through git, so the repository keeps no stale worktrees. Branches with commits stay, and the message says how many.
+- If acpee keeps a worktree, the coordinator's directory is kept too, and the message says why.
+
+**Under the hood**
+
+- Run against the real acpee 0.3.0 with real subagents, including a coordinator whose daemon was started by an older acpee.
+
 ## 0.1.5
 
 **Fixed**

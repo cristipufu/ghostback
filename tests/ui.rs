@@ -2,7 +2,7 @@
 //! effects are tested in `effects.rs`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use graveyard::acpee::Subagent;
+use graveyard::acpee::{Subagent, Teardown};
 use graveyard::sessions::Agent;
 use graveyard::ui::canvas::{Canvas, Hit, text_width};
 use graveyard::ui::input::{Event, Key};
@@ -200,6 +200,115 @@ fn a_subagent_name_has_its_line() {
     // Only a name wider than the sidebar is cut.
     assert!(text.contains("b-0.99-a-name-longer-than-t…"), "{text}");
     assert!(text.lines().all(|line| text_width(line) <= 34), "{text}");
+}
+
+fn known(workspaces: usize, uncommitted: usize, unchecked: usize) -> Option<Teardown> {
+    Some(Teardown {
+        workspaces,
+        uncommitted,
+        unchecked,
+        started: true,
+        ..Default::default()
+    })
+}
+
+#[test]
+fn the_close_question_says_what_acpee_found() {
+    let mut state = state();
+    // billing has two subagents. The question is on screen at once, and says
+    // it is still asking acpee about their work.
+    press(&mut state, &[ch('j'), ch('x')]);
+    let billing = state.selected.clone().unwrap();
+    assert_eq!(state.preview_request.take(), Some(billing.clone()));
+    let (_, text) = frame(&mut state, 34, 22);
+    let tail = |text: &str| -> Vec<String> {
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| line.contains("close billing?"))
+            .unwrap();
+        lines[at..]
+            .iter()
+            .map(|line| line.trim().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        tail(&text),
+        [
+            "close billing?",
+            "its 2 subagents go with it",
+            "checking their work…",
+            "y stops it   any key keeps it"
+        ]
+    );
+    // An answer about another coordinator is not this question's answer.
+    state.answer_preview("someone-else", known(5, 5, 0));
+    assert!(frame(&mut state, 34, 22).1.contains("checking their work…"));
+
+    for (answer, line) in [
+        (known(2, 2, 0), Some("2 have uncommitted work")),
+        (known(2, 1, 1), Some("1 has uncommitted work")),
+        (known(2, 0, 1), Some("1 could not be checked")),
+        (known(2, 0, 0), Some("nothing uncommitted")),
+        // acpee could not say: nothing is claimed either way.
+        (None, None),
+    ] {
+        state.answer_preview(&billing, answer.clone());
+        let (_, text) = frame(&mut state, 34, 22);
+        let shown = tail(&text);
+        match line {
+            Some(line) => assert_eq!(shown[2], line, "{answer:?}\n{text}"),
+            None => assert_eq!(shown.len(), 3, "{text}"),
+        }
+        assert_eq!(shown.last().unwrap(), "y stops it   any key keeps it");
+        assert!(text.lines().all(|line| text_width(line) <= 34), "{text}");
+    }
+    // Only y closes it, whatever the answer was.
+    assert_eq!(press(&mut state, &[ch('y')]), [Effect::Close(billing)]);
+}
+
+#[test]
+fn a_coordinator_without_subagents_still_hears_about_leftover_work() {
+    let mut state = state();
+    // api-gateway shows no subagents, so nothing is said while acpee is asked.
+    press(&mut state, &[ch('x')]);
+    let gateway = state.selected.clone().unwrap();
+    let (_, text) = frame(&mut state, 34, 22);
+    assert!(
+        text.contains("close api-gateway?") && !text.contains("checking"),
+        "{text}"
+    );
+    // A worktree left by a subagent that is gone can still hold work.
+    state.answer_preview(&gateway, known(2, 2, 0));
+    let (_, text) = frame(&mut state, 34, 22);
+    assert!(text.contains("uncommitted work in 2 worktrees"), "{text}");
+    state.answer_preview(&gateway, known(1, 1, 0));
+    assert!(
+        frame(&mut state, 34, 22)
+            .1
+            .contains("uncommitted work in 1 worktree\n")
+    );
+    // Twelve of them still fit the sidebar.
+    state.answer_preview(&gateway, known(12, 12, 0));
+    let (_, text) = frame(&mut state, 34, 22);
+    assert!(text.contains("uncommitted work in 12 worktrees"), "{text}");
+    state.answer_preview(&gateway, known(12, 0, 12));
+    let (_, text) = frame(&mut state, 34, 22);
+    assert!(text.contains("could not check 12 worktrees"), "{text}");
+    // Nothing of acpee's there: the plain question.
+    state.answer_preview(&gateway, known(0, 0, 0));
+    let (_, text) = frame(&mut state, 34, 22);
+    assert!(!text.contains("uncommitted"), "{text}");
+    press(&mut state, &[key(Key::Escape)]);
+
+    // The demo asks acpee nothing.
+    let mut demo = self::state();
+    demo.demo = true;
+    press(&mut demo, &[ch('x')]);
+    assert_eq!(
+        (demo.preview_request.clone(), demo.preview.clone()),
+        (None, None)
+    );
 }
 
 #[test]

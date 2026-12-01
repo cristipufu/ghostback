@@ -6,6 +6,16 @@ use std::time::{Duration, Instant};
 
 const MAX_OUTPUT: usize = 1_048_576;
 
+/// What a program left behind once it exited, whatever its exit status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finished {
+    pub success: bool,
+    /// The exit status in words, such as `exit status: 1`.
+    pub status: String,
+    pub stdout: String,
+    pub stderr: String,
+}
+
 /// A child that is killed and reaped when dropped. With `group`, the child leads
 /// its own process group and the whole group is killed, so helpers it started
 /// do not outlive a timeout.
@@ -90,6 +100,18 @@ pub fn output_group(
     run(program, args, env, timeout, true)
 }
 
+/// Like [`output_group`], for a program whose output matters even when it
+/// exits with a failure: the caller reads the status and both streams.
+#[cfg(unix)]
+pub fn finished_group(
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<Finished> {
+    run_to_end(program, args, env, timeout, true)
+}
+
 #[cfg(unix)]
 fn run(
     program: &str,
@@ -98,6 +120,25 @@ fn run(
     timeout: Duration,
     group: bool,
 ) -> Result<String> {
+    let done = run_to_end(program, args, env, timeout, group)?;
+    if !done.success {
+        return Err(invalid(format!(
+            "{program} failed ({}): {}",
+            done.status,
+            done.stderr.trim()
+        )));
+    }
+    Ok(done.stdout)
+}
+
+#[cfg(unix)]
+fn run_to_end(
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+    group: bool,
+) -> Result<Finished> {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
     let started = Instant::now();
@@ -167,13 +208,12 @@ fn run(
         // SAFETY: fds is a valid two-element array; a negative fd is ignored by poll.
         unsafe { libc::poll(fds.as_mut_ptr(), 2, 20) };
     };
-    if !status.success() {
-        return Err(invalid(format!(
-            "{program} failed ({status}): {}",
-            String::from_utf8_lossy(&err).trim()
-        )));
-    }
-    Ok(String::from_utf8(out)?)
+    Ok(Finished {
+        success: status.success(),
+        status: status.to_string(),
+        stdout: String::from_utf8(out)?,
+        stderr: String::from_utf8_lossy(&err).into_owned(),
+    })
 }
 
 #[cfg(not(unix))]
@@ -189,6 +229,18 @@ pub fn output_group(
     timeout: Duration,
 ) -> Result<String> {
     output_with(program, args, env, timeout)
+}
+
+#[cfg(not(unix))]
+pub fn finished_group(
+    _program: &str,
+    _args: &[&str],
+    _env: &[(&str, &str)],
+    _timeout: Duration,
+) -> Result<Finished> {
+    Err(invalid(
+        "native process execution currently supports Unix platforms",
+    ))
 }
 
 #[cfg(not(unix))]

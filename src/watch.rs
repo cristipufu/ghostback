@@ -237,14 +237,15 @@ pub fn scan_with(
 }
 
 /// Drops everything kept for a session that is over: its enrollment, its turn
-/// state, its exit marker and its private directory. Its acpee daemon is asked
-/// to stop first, and the directory stays if that daemon could not be stopped.
+/// state, its exit marker and its private directory. acpee is asked to end its
+/// subagents and remove their worktrees first. The directory stays when acpee
+/// kept something in it, and the session is left for the next pass while the
+/// sidebar is tearing it down.
 fn forget_session(state_dir: &Path, key: &str) {
-    let stopped = runtime::coordinator_dir(state_dir, key)
-        .and_then(|dir| crate::acpee::stop_daemon(&dir))
-        .is_ok();
-    if stopped {
-        runtime::launch::remove(state_dir, key);
+    match runtime::coordinator_dir(state_dir, key).map(|dir| crate::acpee::retire(&dir)) {
+        Ok(retired) if retired.busy => return,
+        Ok(retired) if retired.removable => runtime::launch::remove(state_dir, key),
+        _ => {}
     }
     enroll::forget(state_dir, key);
     activity::forget(state_dir, key);

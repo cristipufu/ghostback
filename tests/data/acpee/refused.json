@@ -1,0 +1,12 @@
+{
+  "agents": [],
+  "orphans": [],
+  "totals": {
+    "agents": 0,
+    "with_uncommitted": 0,
+    "with_unmerged": 0
+  },
+  "kept_branches": [],
+  "daemon_stopped": false,
+  "error": "ACP runtime error: daemon teardown returned HTTP 404 Not Found; a running daemon must support teardown"
+}

@@ -48,6 +48,11 @@ the repository settings after regenerating it.
   terminals, or signal a process the test did not start.
 - Spawn the binary through `common::cli`, which clears ambient `GRAVEYARD_*`
   variables, so the suite passes inside a Graveyard coordinator.
+- A change to how Graveyard talks to acpee is also run against the real one:
+  `cargo test --test real_acpee -- --ignored --test-threads=1`. It needs acpee
+  0.3.0 or newer and `python3`, starts real subagents with a stand-in harness
+  in a temporary repository, and is ignored by default. When acpee's output
+  changes, replace the reports in `tests/data/acpee` with what it prints.
 
 ## Where things go
 

@@ -120,6 +120,9 @@ fn context(sandbox: &Sandbox, terminal: &Arc<RecordingTerminal>) -> Context {
     context.shell = test_shell();
     context.find_acpee = || Some(PathBuf::from("/nonexistent/acpee"));
     context.install_acpee = || Err(invalid("the test never installs acpee"));
+    // No acpee is run: a closed coordinator is retired as if none were installed.
+    context.retire_acpee = |dir| graveyard::acpee::retire_with(None, dir);
+    context.preview_acpee = |_| None;
     // Tests do not run in a terminal whose width means anything.
     context.width = || None;
     context
@@ -383,6 +386,129 @@ fn placing_swaps_two_visible_coordinators_and_hiding_closes_one_pane() {
             .unwrap()
             .contains("already hidden")
     );
+}
+
+/// Launches one coordinator and waits until it is captured.
+fn launched(sandbox: &Sandbox, ctx: &Context) -> String {
+    let outcome = effects::execute(
+        ctx,
+        GridLayout::Single,
+        &Effect::Launch(LaunchRequest {
+            agent: Agent::Claude,
+            cwd: sandbox.workspace.clone(),
+        }),
+    );
+    let key = outcome.select.unwrap();
+    wait_for("the agent to be captured", Duration::from_secs(15), || {
+        sandbox
+            .store
+            .binding(&key)
+            .unwrap()
+            .is_some_and(|b| b.phase == Phase::Active)
+    });
+    key
+}
+
+/// Whether the coordinator's session host was still running when acpee was
+/// asked to tear down. `None` until it is asked.
+static HOST_ALIVE_AT_TEARDOWN: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+#[test]
+fn closing_stops_the_agent_before_acpee_tears_down_and_says_what_was_kept() {
+    let sandbox = Sandbox::new();
+    let terminal = RecordingTerminal::with_panes(&[(SIDEBAR, SIDEBAR_TTY)]);
+    let mut ctx = context(&sandbox, &terminal);
+    // acpee removed everything it made and kept two branches that have commits.
+    ctx.retire_acpee = |dir| {
+        let key = dir.file_name().unwrap().to_str().unwrap();
+        let state = dir.parent().unwrap().parent().unwrap();
+        *HOST_ALIVE_AT_TEARDOWN.lock().unwrap() = Some(runtime::live_pty(state, key).is_some());
+        graveyard::acpee::Retired {
+            removable: true,
+            kept_branches: vec!["acpee/agt_1".into(), "acpee/agt_2".into()],
+            ..Default::default()
+        }
+    };
+    let key = launched(&sandbox, &ctx);
+    let directory = runtime::coordinator_dir(sandbox.state(), &key).unwrap();
+    let outcome = effects::execute(&ctx, GridLayout::Single, &Effect::Close(key.clone()));
+    assert_eq!(
+        outcome.message.as_deref(),
+        Some("closed workspace. 2 branches kept")
+    );
+    assert!(!outcome.error);
+    // The agent could no longer call acpee by the time its subagents went.
+    assert_eq!(*HOST_ALIVE_AT_TEARDOWN.lock().unwrap(), Some(false));
+    assert!(!directory.exists());
+}
+
+#[test]
+fn closing_keeps_the_directory_when_acpee_kept_something_in_it() {
+    let sandbox = Sandbox::new();
+    let terminal = RecordingTerminal::with_panes(&[(SIDEBAR, SIDEBAR_TTY)]);
+    let mut ctx = context(&sandbox, &terminal);
+    ctx.retire_acpee = |_| graveyard::acpee::Retired {
+        problem: Some("acpee kept b-switched: owned worktree has switched branches".into()),
+        ..Default::default()
+    };
+    let key = launched(&sandbox, &ctx);
+    let host = runtime::live_pty(sandbox.state(), &key).unwrap();
+    let directory = runtime::coordinator_dir(sandbox.state(), &key).unwrap();
+    std::fs::create_dir_all(directory.join("worktrees/agt_kept")).unwrap();
+    std::fs::write(
+        directory.join("worktrees/agt_kept/work.txt"),
+        "someone's work",
+    )
+    .unwrap();
+
+    let outcome = effects::execute(&ctx, GridLayout::Single, &Effect::Close(key.clone()));
+    // The session is closed all the same, and the person is told what stayed.
+    assert!(outcome.error);
+    let message = outcome.message.unwrap();
+    assert_eq!(
+        message,
+        "closed workspace. acpee kept b-switched: owned worktree has switched branches"
+    );
+    assert!(!graveyard::native::alive(&host.host_key));
+    assert_eq!(
+        sandbox.store.binding(&key).unwrap().unwrap().phase,
+        Phase::Retired
+    );
+    assert!(!enroll::is_enrolled(sandbox.state(), &key));
+    // What acpee kept is still there.
+    assert_eq!(
+        std::fs::read_to_string(directory.join("worktrees/agt_kept/work.txt")).unwrap(),
+        "someone's work"
+    );
+}
+
+#[test]
+fn the_close_question_asks_acpee_about_this_coordinator_only() {
+    let sandbox = Sandbox::new();
+    let terminal = RecordingTerminal::with_panes(&[(SIDEBAR, SIDEBAR_TTY)]);
+    let mut ctx = context(&sandbox, &terminal);
+    ctx.preview_acpee = |dir| {
+        // The answer carries the directory it was asked about.
+        Some(graveyard::acpee::Teardown {
+            workspaces: 3,
+            uncommitted: 1,
+            kept_branches: vec![dir.display().to_string()],
+            started: true,
+            ..Default::default()
+        })
+    };
+    let key = "0195f2b0-7c10-7000-8000-0000000000aa";
+    let answer = effects::preview(&ctx, key).unwrap();
+    assert_eq!((answer.workspaces, answer.uncommitted), (3, 1));
+    assert_eq!(
+        answer.kept_branches,
+        [runtime::coordinator_dir(sandbox.state(), key)
+            .unwrap()
+            .display()
+            .to_string()]
+    );
+    // A key that is not a session key reaches no directory.
+    assert!(effects::preview(&ctx, "../escape").is_none());
 }
 
 #[test]

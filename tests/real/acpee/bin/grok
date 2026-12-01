@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+# A stand-in ACP agent: it answers the handshake acpee needs and finishes every turn at once.
+import json, sys
+for line in sys.stdin:
+    try:
+        frame = json.loads(line)
+    except Exception:
+        continue
+    method, rid = frame.get("method"), frame.get("id")
+    if rid is None or method is None:
+        continue
+    if method == "initialize":
+        result = {"protocolVersion": 1, "agentCapabilities": {}}
+    elif method == "session/new":
+        result = {"sessionId": "fixture-session"}
+    elif method == "session/prompt":
+        result = {"stopReason": "end_turn"}
+    elif method == "session/set_config_option":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "unsupported"}}), flush=True)
+        continue
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}), flush=True)

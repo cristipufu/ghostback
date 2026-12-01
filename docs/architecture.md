@@ -47,7 +47,7 @@ AppleScript terminal `id`, which Ghostty exposes for its `SurfaceView` UUID.
 | `runtime::pty` | Session hosts, viewport clients, and their registry |
 | `runtime::launch` | A coordinator's private directory and its launch command |
 | `runtime::resume` | Starting a new host for a saved coordinator |
-| `acpee` | Finding the external `acpee` binary, reading its status, stopping its daemon |
+| `acpee` | Finding the external `acpee` binary, reading its status, asking it to tear down what it made |
 | `terminal` | The `Terminals` trait and its Ghostty implementation |
 | `ui` | The sidebar: state machine, renderer, input parser, effects |
 | `install` | Journaled setup, rollback, and uninstall |
@@ -161,8 +161,13 @@ only while the row still matches. A slow observer cannot undo a newer fact.
 - **Failure is not fatal to a pass.** One session's unreadable registry is
   recorded for that session and the watcher moves on.
 - **A session that is over is forgotten.** Once a retired session has no host
-  left, the watcher stops its acpee daemon, removes its private directory and
-  stops watching it. The saved row stays until it ages out.
+  left, the watcher has acpee tear down its subagents, removes its private
+  directory and stops watching it. The saved row stays until it ages out.
+- **Whoever made a thing removes it.** acpee makes the subagents, their
+  worktrees and their branches, so `acpee teardown` removes them. Graveyard
+  deletes a coordinator's directory only after acpee reports that nothing of
+  its own is left there, and keeps it otherwise. The sidebar and the watcher
+  both do this; `teardown.lock` in that directory lets one of them at a time.
 - **The launch directory is the saved directory.** An agent reports wherever
   its tools moved to; the conversation is filed under where it was started.
 

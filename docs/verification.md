@@ -14,7 +14,8 @@ cargo test --locked
 node --test tests/bridges.mjs
 ```
 
-- 207 Rust tests and 2 Node tests pass on macOS. They also pass when run from
+- 218 Rust tests and 2 Node tests pass on macOS. Three more run against the
+  real acpee and are ignored by default; see "Run against acpee". They also pass when run from
   inside a Graveyard coordinator: every test clears the ambient `GRAVEYARD_*`
   variables and uses a temporary state directory.
 - The release executable is about 2.8 MiB, under the 10 MiB budget CI enforces
@@ -130,6 +131,36 @@ itself created.
   for a change of grid size. Listing Ghostty's panes was most of the earlier
   2 to 4 s; it now asks only for each pane's ID and tty.
 
+## Run against acpee
+
+`cargo test --test real_acpee -- --ignored --test-threads=1` starts real
+subagents under the installed acpee, in a temporary repository and state
+directory, and runs Graveyard's own teardown code on them. The subagents are
+real acpee workers with real worktrees; the harness each one runs is a
+stand-in that answers the protocol and does no work. Run with acpee 0.3.0:
+
+- The close question's numbers come out right: three builders and a reviewer
+  that works in one builder's worktree are three worktrees, one of them with
+  uncommitted work. acpee's own total counts that worktree twice.
+- After the teardown no acpee process is left, the worktrees are gone, the
+  repository lists no stale worktree, and the one branch with a commit is
+  still there. A second teardown finds nothing to do.
+- A worktree a subagent moved to another branch is kept by acpee. Graveyard
+  reports it, with acpee's reason, and does not delete the directory.
+- A daemon started by acpee 0.2.1, and by 0.2.3, cannot tear down. It is
+  stopped by its recorded pid and the state it left is then torn down by
+  0.3.0. This path is macOS only, like the rest of process inspection.
+
+The tests of the report parser use four reports acpee 0.3.0 printed in those
+runs, kept in `tests/data/acpee`.
+
+The same was run through the real sidebar in a scratch Ghostty tab, with a
+stand-in coordinator that starts the subagents through `acpee stdio`: `x`
+showed `its 4 subagents go with it` and, within a second, `1 has uncommitted
+work`; `y` closed the session, removed the worktrees and the directory, and
+said `1 branch kept`. With a worktree acpee keeps, the session closed, the
+message gave acpee's reason, and the directory stayed with that worktree in it.
+
 ## Checked by hand
 
 - The sidebar was also driven in a private pty at 33 columns. With two spinners
@@ -159,6 +190,11 @@ None of these was run:
 
 - Resume after a crash or a reboot with a real agent, and coordinators other
   than Claude Code.
+- Closing a coordinator whose subagents run real agents and hold worktrees of
+  many gigabytes: how long acpee takes to remove them, and how the sidebar
+  reads meanwhile.
+- The watcher tearing down a coordinator whose agent exited by itself. It
+  calls the same code as the sidebar, but under launchd it was not run.
 - That the sidebar shows a coordinator as waiting when Claude Code stops for a
   permission prompt or ends its turn.
 - That Ghostty shows the notification Graveyard asks for when a coordinator

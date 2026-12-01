@@ -5,7 +5,7 @@
 
 use super::canvas::{Canvas, Color, Hit, Style, text_width, truncate, truncate_start};
 use super::model::{Coordinator, Status};
-use super::state::{AppState, Mode, NewForm};
+use super::state::{AppState, Loss, Mode, NewForm};
 use crate::activity;
 use crate::sessions::Agent;
 
@@ -477,6 +477,59 @@ fn help(canvas: &mut Canvas, top: u16, bottom: u16) {
     }
 }
 
+/// The close question: who is closed, what goes with it, what acpee says
+/// would be lost, and the keys.
+fn close_question(state: &AppState, key: &str) -> Vec<(String, Style)> {
+    let closing = state.snapshot.find(key);
+    let name = closing.map_or("this session", |coordinator| coordinator.project.as_str());
+    let subagents = closing.map_or(0, |coordinator| coordinator.workers.len());
+    let red = Style::fg(Color::RED);
+    let mut rows = vec![(format!("close {name}?"), red)];
+    // Its subagents go with it, and so does anything they did not commit.
+    match subagents {
+        0 => {}
+        1 => rows.push(("its subagent goes with it".to_owned(), red)),
+        many => rows.push((format!("its {many} subagents go with it"), red)),
+    }
+    let loss = state
+        .preview
+        .as_ref()
+        .filter(|preview| preview.key == key)
+        .map(|preview| &preview.loss);
+    // After "its subagents", a bare count reads as theirs. Alone, it needs a
+    // noun, and the line still has to fit the sidebar.
+    let plural = |count: usize| if count == 1 { "" } else { "s" };
+    match loss {
+        Some(Loss::Checking) if subagents > 0 => {
+            rows.push(("checking their work…".to_owned(), Style::DIM));
+        }
+        Some(Loss::Known(report)) if report.uncommitted > 0 => {
+            let count = report.uncommitted;
+            let line = match (subagents > 0, count) {
+                (true, 1) => "1 has uncommitted work".to_owned(),
+                (true, _) => format!("{count} have uncommitted work"),
+                (false, _) => format!("uncommitted work in {count} worktree{}", plural(count)),
+            };
+            rows.push((line, red));
+        }
+        Some(Loss::Known(report)) if report.unchecked > 0 => {
+            let count = report.unchecked;
+            let line = if subagents > 0 {
+                format!("{count} could not be checked")
+            } else {
+                format!("could not check {count} worktree{}", plural(count))
+            };
+            rows.push((line, Style::fg(Color::YELLOW)));
+        }
+        Some(Loss::Known(report)) if report.workspaces > 0 => {
+            rows.push(("nothing uncommitted".to_owned(), Style::DIM));
+        }
+        _ => {}
+    }
+    rows.push(("y stops it   any key keeps it".to_owned(), Style::DIM));
+    rows
+}
+
 /// Draws the footer and returns how many rows it took.
 fn footer(state: &AppState, canvas: &mut Canvas) -> u16 {
     let (width, height) = (canvas.width, canvas.height);
@@ -488,29 +541,12 @@ fn footer(state: &AppState, canvas: &mut Canvas) -> u16 {
             1
         }
         Mode::ConfirmClose(key) => {
-            let closing = state.snapshot.find(key);
-            let name = closing.map_or("this session", |coordinator| coordinator.project.as_str());
-            // Its subagents go with it, and so does anything they did not commit.
-            let subagents = closing.map_or(0, |coordinator| coordinator.workers.len());
-            let rows = if subagents == 0 { 2 } else { 3 };
-            let top = height.saturating_sub(rows);
-            canvas.put(
-                1,
-                top,
-                room,
-                &format!("close {name}?"),
-                Style::fg(Color::RED),
-            );
-            if subagents > 0 {
-                let them = if subagents == 1 {
-                    "its subagent goes with it".to_owned()
-                } else {
-                    format!("its {subagents} subagents go with it")
-                };
-                canvas.put(1, top + 1, room, &them, Style::fg(Color::RED));
+            let rows = close_question(state, key);
+            let top = height.saturating_sub(rows.len() as u16);
+            for (index, (text, style)) in rows.iter().enumerate() {
+                canvas.put(1, top + index as u16, room, text, *style);
             }
-            canvas.put(1, last, room, "y stops it   any key keeps it", Style::DIM);
-            rows
+            rows.len() as u16
         }
         Mode::ConfirmInstall(_) => {
             canvas.put(

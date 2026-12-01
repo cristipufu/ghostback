@@ -168,6 +168,24 @@ impl Toast {
     }
 }
 
+/// What closing a coordinator would discard, for the question on screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preview {
+    /// The coordinator the question is about.
+    pub key: String,
+    pub loss: Loss,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Loss {
+    /// acpee is being asked.
+    Checking,
+    /// acpee answered.
+    Known(crate::acpee::Teardown),
+    /// acpee could not say.
+    Unknown,
+}
+
 pub struct AppState {
     pub snapshot: Snapshot,
     /// False until the first snapshot arrives.
@@ -191,6 +209,11 @@ pub struct AppState {
     pub demo: bool,
     /// Set when the whole screen should be repainted.
     pub repaint: bool,
+    /// What the close question on screen knows about the work at stake.
+    pub preview: Option<Preview>,
+    /// A coordinator whose close question was just asked. The sidebar takes
+    /// it and asks acpee what closing would discard.
+    pub preview_request: Option<String>,
 }
 
 impl AppState {
@@ -212,6 +235,16 @@ impl AppState {
             quit: false,
             demo: false,
             repaint: false,
+            preview: None,
+            preview_request: None,
+        }
+    }
+
+    /// Records acpee's answer, if the question it was asked for is still the
+    /// one on screen.
+    pub fn answer_preview(&mut self, key: &str, answer: Option<crate::acpee::Teardown>) {
+        if let Some(preview) = self.preview.as_mut().filter(|preview| preview.key == key) {
+            preview.loss = answer.map_or(Loss::Unknown, Loss::Known);
         }
     }
 
@@ -523,6 +556,13 @@ impl AppState {
                 }
                 Key::Char('x') => {
                     if let Some(key) = selected {
+                        // The question is asked at once. What acpee knows
+                        // about the work at stake is added when it answers.
+                        self.preview = (!self.demo).then(|| Preview {
+                            key: key.clone(),
+                            loss: Loss::Checking,
+                        });
+                        self.preview_request = (!self.demo).then(|| key.clone());
                         self.mode = Mode::ConfirmClose(key);
                     }
                 }

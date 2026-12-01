@@ -28,6 +28,10 @@ pub struct Context {
     pub find_acpee: fn() -> Option<PathBuf>,
     /// Installs acpee when the person agreed to.
     pub install_acpee: fn() -> Result<PathBuf>,
+    /// Ends what acpee runs for a coordinator that is closed.
+    pub retire_acpee: fn(&Path) -> acpee::Retired,
+    /// Asks acpee what closing a coordinator would discard.
+    pub preview_acpee: fn(&Path) -> Option<acpee::Teardown>,
     /// The controlling terminal of the sidebar process.
     pub tty: Option<String>,
     /// The last pane inventory, shared with the refresh thread.
@@ -82,6 +86,8 @@ impl Context {
             shell: Shell::login(),
             find_acpee: acpee::find,
             install_acpee: acpee::install,
+            retire_acpee: acpee::retire,
+            preview_acpee: acpee::preview,
             tty,
             surfaces: Mutex::new(Vec::new()),
             sidebar: Mutex::new(None),
@@ -387,10 +393,19 @@ fn close(ctx: &Context, key: &str) -> Result<Outcome> {
     let pane = pane_for_key(ctx, key).ok().flatten();
     // Retire first: once the processes are gone the row must not look resumable.
     ctx.store.close(key, "Closed from the sidebar.")?;
-    let daemon = runtime::coordinator_dir(state_dir, key)
-        .and_then(|dir| acpee::stop_daemon(&dir))
-        .err();
-    let stopped = match runtime::kill_pty(state_dir, key) {
+    // The agent goes before its subagents. While it runs it can call acpee
+    // again, and a daemon it restarted would be left in a deleted directory.
+    let stopped = runtime::kill_pty(state_dir, key);
+    let pane_error = pane.and_then(|pane| ctx.terminals.close(pane).err());
+    // acpee made the subagents and their worktrees, so acpee removes them.
+    let acpee = match runtime::coordinator_dir(state_dir, key) {
+        Ok(dir) => (ctx.retire_acpee)(&dir),
+        Err(error) => acpee::Retired {
+            problem: Some(error.to_string()),
+            ..acpee::Retired::default()
+        },
+    };
+    let stopped = match stopped {
         Ok(stopped) => stopped,
         Err(error) => {
             return Ok(Outcome::fail(format!(
@@ -398,13 +413,14 @@ fn close(ctx: &Context, key: &str) -> Result<Outcome> {
             )));
         }
     };
-    let pane_error = pane.and_then(|pane| ctx.terminals.close(pane).err());
     let gone = stopped.exited || !stopped.was_running;
     if gone {
         enroll::forget(state_dir, key);
         activity::forget(state_dir, key);
         runtime::resume::clear_exit(state_dir, key);
-        if daemon.is_none() {
+        // The directory goes only when acpee says nothing of its own is left
+        // in it. A worktree acpee kept is someone's work.
+        if acpee.removable {
             runtime::launch::remove(state_dir, key);
         }
     }
@@ -413,17 +429,28 @@ fn close(ctx: &Context, key: &str) -> Result<Outcome> {
             "{label}: its session host did not exit. It is retired and will not be resumed."
         )));
     }
-    if let Some(error) = daemon {
-        return Ok(Outcome::fail(format!(
-            "closed {label}. acpee was not stopped: {error}"
-        )));
+    if let Some(problem) = acpee.problem {
+        // Whatever is still on disk stays in the coordinator's directory.
+        return Ok(Outcome::fail(format!("closed {label}. {problem}")));
     }
     if let Some(error) = pane_error {
         return Ok(Outcome::fail(format!(
             "closed {label}. Its pane could not be closed: {error}"
         )));
     }
-    Ok(Outcome::say(format!("closed {label}")))
+    Ok(Outcome::say(match acpee.kept_branches.len() {
+        0 => format!("closed {label}"),
+        1 => format!("closed {label}. 1 branch kept"),
+        kept => format!("closed {label}. {kept} branches kept"),
+    }))
+}
+
+/// What closing this coordinator would discard, as far as acpee can say.
+/// Nothing is changed. It is slow on a busy machine, so it never runs on the
+/// worker that carries out effects.
+pub fn preview(ctx: &Context, key: &str) -> Option<acpee::Teardown> {
+    let dir = runtime::coordinator_dir(ctx.state_dir(), key).ok()?;
+    (ctx.preview_acpee)(&dir)
 }
 
 /// Coordinators with a running host, in launch order.
