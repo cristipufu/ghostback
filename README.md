@@ -83,7 +83,7 @@ One coordinator per project, all in one list. <kbd>u</kbd> jumps to the next one
 
 ## Keys
 
-| | |
+| Key | What it does |
 | :-- | :-- |
 | <kbd>n</kbd> | New coordinator |
 | <kbd>↵</kbd> | Show it, or focus it |
