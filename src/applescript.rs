@@ -322,6 +322,7 @@ pub const APPLY_GRID_SCRIPT: &str = r#"on run argv
             set cCwd to item (baseIdx + 1) of argv
             set cTitle to item (baseIdx + 2) of argv
             set cCmd to item (baseIdx + 3) of argv
+            if cCmd is "" then exit repeat
             set cfg to new surface configuration
             if cCwd is not "" then
                 set initial working directory of cfg to cCwd
@@ -341,7 +342,7 @@ pub const APPLY_GRID_SCRIPT: &str = r#"on run argv
             set end of rowFirstIds to (id of newTrm as text)
         end repeat
         set outLines to ""
-        repeat with r from 1 to rowCount
+        repeat with r from 1 to (count of rowFirstIds)
             set prevId to item r of rowFirstIds
             if outLines is "" then
                 set outLines to prevId
@@ -355,6 +356,7 @@ pub const APPLY_GRID_SCRIPT: &str = r#"on run argv
                     set cCwd to item (baseIdx + 1) of argv
                     set cTitle to item (baseIdx + 2) of argv
                     set cCmd to item (baseIdx + 3) of argv
+                    if cCmd is "" then exit repeat
                     set cfg to new surface configuration
                     if cCwd is not "" then
                         set initial working directory of cfg to cCwd

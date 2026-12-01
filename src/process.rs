@@ -48,15 +48,27 @@ fn drain(pipe: &mut impl Read, bytes: &mut Vec<u8>) -> Result<bool> {
 
 #[cfg(unix)]
 pub fn output(program: &str, args: &[&str], timeout: Duration) -> Result<String> {
+    output_with(program, args, &[], timeout)
+}
+
+#[cfg(unix)]
+pub fn output_with(
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<String> {
     let started = Instant::now();
-    let mut child = OwnedChild(
-        Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?,
-    );
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = OwnedChild(command.spawn()?);
     let mut stdout = child
         .0
         .stdout
@@ -103,6 +115,16 @@ pub fn output(program: &str, args: &[&str], timeout: Duration) -> Result<String>
 
 #[cfg(not(unix))]
 pub fn output(_program: &str, _args: &[&str], _timeout: Duration) -> Result<String> {
+    output_with(_program, _args, &[], _timeout)
+}
+
+#[cfg(not(unix))]
+pub fn output_with(
+    _program: &str,
+    _args: &[&str],
+    _env: &[(&str, &str)],
+    _timeout: Duration,
+) -> Result<String> {
     Err(invalid(
         "native process execution currently supports Unix platforms",
     ))

@@ -227,7 +227,7 @@ pub enum UiEffect {
         cwd: PathBuf,
     },
     Retry(Option<String>),
-    DockSidebar,
+
     CopyCommand(String),
     HideSession(usize),
     CloseSession(usize),

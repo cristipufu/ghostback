@@ -154,12 +154,18 @@ fn handle_spawn_effect(
         .and_then(|k| Uuid::parse_str(k).ok());
     let in_docked_sidebar = state.view == ViewMode::Sidebar && state.self_key.is_some();
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("graveyard"));
-    let acpee_bin = crate::acpee::locate();
-    if let Some(launch) = &coordinator {
-        if let Err(error) = crate::acpee::require(&acpee_bin) {
-            state.set_toast(error.to_string(), true);
-            return;
+    let acpee_bin = if coordinator.is_some() {
+        match crate::acpee::ensure() {
+            Ok(path) => path,
+            Err(error) => {
+                state.set_toast(error.to_string(), true);
+                return;
+            }
         }
+    } else {
+        crate::acpee::locate()
+    };
+    if let Some(launch) = &coordinator {
         if let Err(error) = runtime::prepare_coordinator(
             &store.directory,
             launch.agent,
@@ -611,7 +617,7 @@ fn handle_attach_hidden_pty(
     }
 }
 
-fn collect_or_spawn_grid_cells(
+fn collect_grid_cells(
     store: &Store,
     state: &AppState,
     total_cells: usize,
@@ -644,22 +650,6 @@ fn collect_or_spawn_grid_cells(
             ordered_ptys.push((meta.pty_id, meta.cwd, lbl));
         }
     }
-    while ordered_ptys.len() < total_cells {
-        let new_pty_id = runtime::generate_synthetic_terminal_key();
-        let lbl = format!("pane-{}", ordered_ptys.len() + 1);
-        if let Ok(meta) = runtime::spawn_managed_pty(
-            &exe,
-            &store.directory,
-            &new_pty_id,
-            &default_cwd,
-            &lbl,
-            None,
-        ) {
-            ordered_ptys.push((meta.pty_id, meta.cwd, lbl));
-        } else {
-            break;
-        }
-    }
 
     let total_ptys = ordered_ptys.len();
     let mut cells = Vec::with_capacity(total_cells);
@@ -675,7 +665,7 @@ fn collect_or_spawn_grid_cells(
         } else {
             cells.push(macos::GridCellSpec {
                 cwd: default_cwd.clone(),
-                title: format!("pane-{}", i + 1),
+                title: String::new(),
                 command: String::new(),
             });
         }
@@ -720,7 +710,15 @@ fn handle_apply_grid_layout(
 ) {
     let (rows, cols) = layout.dimensions();
     let total_cells = layout.cells();
-    let (cells, total_ptys) = collect_or_spawn_grid_cells(store, state, total_cells);
+    let (cells, total_ptys) = collect_grid_cells(store, state, total_cells);
+    let shown = cells.iter().filter(|cell| !cell.command.is_empty()).count();
+    if shown == 0 {
+        state.set_toast(
+            "No coordinators to arrange. Press n to start one.".to_owned(),
+            true,
+        );
+        return;
+    }
 
     if runtime::close_all_viewports(&store.directory).unwrap_or(0) > 0 {
         std::thread::sleep(Duration::from_millis(75));
@@ -736,14 +734,18 @@ fn handle_apply_grid_layout(
                 state.selected_key = Some(first.to_string());
             }
             notify_refresh(refresh_tx, false);
-            let background = total_ptys.saturating_sub(total_cells);
+            let background = total_ptys.saturating_sub(shown);
             let message = if background == 0 {
-                format!("{} is showing {} panes.", layout.short_label(), total_cells)
+                format!(
+                    "{} is showing {} coordinators.",
+                    layout.short_label(),
+                    shown
+                )
             } else {
                 format!(
                     "{} is showing {}. {} keep working in the background. Right-click one to bring it into a slot.",
                     layout.short_label(),
-                    total_cells,
+                    shown,
                     background
                 )
             };
@@ -921,10 +923,7 @@ fn execute_effect(
             }
             Err(e) => state.set_toast(format!("Retry failed: {e}"), true),
         },
-        UiEffect::DockSidebar => match dock_sidebar(store) {
-            Ok(_) => state.set_toast("Docked Graveyard on the left", false),
-            Err(e) => state.set_toast(format!("Could not dock sidebar: {e}"), true),
-        },
+
         UiEffect::CopyCommand(cmd) => match copy_to_clipboard(&cmd) {
             Ok(()) => state.set_toast("Copied exact resume command to clipboard", false),
             Err(e) => state.set_toast(format!("Clipboard failed: {e}"), true),

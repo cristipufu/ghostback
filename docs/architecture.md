@@ -41,7 +41,7 @@ Ghostty source references checked at v1.4.0:
 | `macos` | Live Ghostty inventory for the watcher, plus AppleScript focus/split/title effects |
 | `applescript` | Native Ghostty AppleScript automation templates for focus, title overrides, and split/tab creation |
 | `app` | Capture watcher, shell identity, shell readiness, and agent launch orchestration |
-| `acpee` | External `acpee` 0.1.1 binary only: locate it, check the version, own one state directory per coordinator, read status JSON, and stop that daemon |
+| `acpee` | External `acpee` binary, 0.1.1 or newer: locate it, install or upgrade when needed, own one state directory per coordinator, read status JSON, and stop that daemon |
 | `runtime` | Stored terminal-child tasks, turn waiting, pty viewports, and the `graveyard delegate` pipeline |
 | `runtime::launch` | Turns an acpee endpoint into harness argv and coordinator files. The older terminal-child path still injects `graveyard mcp` |
 | `runtime::mcp` | Built-in stdio JSON-RPC 2.0 MCP server (`graveyard_delegate`, `graveyard_ask`, `graveyard_reply`, `graveyard_wait`, `graveyard_tasks`) |

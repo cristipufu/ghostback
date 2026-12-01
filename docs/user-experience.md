@@ -7,11 +7,7 @@ cargo build --release --locked
 ./target/release/graveyard
 ```
 
-A coordinator also needs acpee 0.1.1:
-
-```sh
-brew install cristipufu/tap/acpee
-```
+A coordinator needs acpee 0.1.1 or newer. Graveyard installs it, or upgrades an older copy, when you start a coordinator. An already compatible acpee is left alone.
 
 `graveyard` is the app. The first launch installs capture for this account and opens the sidebar. Later launches open the sidebar directly. If Ghostty is not running, Graveyard starts it in the background so its saved windows can come back. Each restored shell resumes the agent Graveyard launched in that terminal. The sidebar lists only those sessions. Agents and shells you opened yourself stay out of it.
 
@@ -84,10 +80,10 @@ terminal. Questions and permission prompts stay there.
   injects the acpee MCP for a private state directory and does not inject
   `graveyard_delegate`. The coordinator starts subagents with acpee. Those
   subagents are headless ACP processes, not Ghostty panes.
-- **acpee**: Coordinators need the `acpee` 0.1.1 executable (`brew install
-  cristipufu/tap/acpee`). Graveyard checks that version when the coordinator
-  is actually launched. Each coordinator has its own daemon. Status is read
-  from `acpee status`, which does not start a daemon.
+- **acpee**: Coordinators need `acpee` 0.1.1 or newer. Graveyard installs or
+  upgrades it when a coordinator is launched, and uses a compatible binary
+  unchanged. Each coordinator has its own daemon. Status is read from
+  `acpee status`, which does not start a daemon.
 - **Terminal children**: `graveyard delegate`, `ask`, `reply`, `wait`, and
   `tasks` still exist for an enrolled terminal child. That path is not what
   `n` launches.

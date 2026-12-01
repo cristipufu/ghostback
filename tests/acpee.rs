@@ -33,10 +33,12 @@ fn status_json_becomes_sidebar_workers() {
 }
 
 #[test]
-fn version_line_must_match_exactly() {
+fn version_line_accepts_the_compatible_range() {
     assert!(accepted_version("acpee 0.1.1\n"));
+    assert!(accepted_version("acpee 0.2.0"));
     assert!(!accepted_version("acpee 0.1.0"));
     assert!(!accepted_version("0.1.1"));
+    assert!(!accepted_version("acpee"));
 }
 
 #[test]

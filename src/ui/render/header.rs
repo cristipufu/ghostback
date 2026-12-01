@@ -184,7 +184,6 @@ pub(super) fn render_header(state: &AppState, canvas: &mut Canvas) {
                 HitTarget::TriggerRetrySelected,
                 palette::ATTENTION_FG,
             ),
-            ("◧ d:Dock", HitTarget::TriggerDockSidebar, palette::SHELL_FG),
             (
                 if state.agents_only {
                     "a:Agents Only"

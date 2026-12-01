@@ -12,8 +12,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
 
-pub const REQUIRED_VERSION: &str = "0.1.1";
+/// Oldest `acpee` release whose stdio and status CLI this app drives.
+const MIN_VERSION: (u64, u64, u64) = (0, 1, 1);
 const STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
+const BREW_TIMEOUT: Duration = Duration::from_secs(180);
 const PREVIEW_CHARS: usize = 180;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,11 +54,26 @@ pub struct Endpoint {
 }
 
 pub fn accepted_version(text: &str) -> bool {
-    text.trim() == format!("acpee {REQUIRED_VERSION}")
+    parsed_version(text).is_some_and(|version| version >= MIN_VERSION)
 }
 
-/// Finds an installed binary. A missing install returns the name `acpee` so a
-/// later version check can explain how to install it.
+fn parsed_version(text: &str) -> Option<(u64, u64, u64)> {
+    let mut tokens = text.split_whitespace();
+    if tokens.next() != Some("acpee") {
+        return None;
+    }
+    let rest = tokens.next()?;
+    let mut parts = rest.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Finds an installed binary. A missing install returns the name `acpee`.
 pub fn locate() -> PathBuf {
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
@@ -75,23 +92,88 @@ pub fn locate() -> PathBuf {
     PathBuf::from("acpee")
 }
 
-pub fn require(binary: &Path) -> Result<()> {
+fn version_text(binary: &Path) -> Result<String> {
     let program = binary
         .to_str()
         .ok_or_else(|| invalid("acpee path is not valid UTF-8"))?;
-    let text = crate::process::output(program, &["--version"], STATUS_TIMEOUT).map_err(|_| {
-        invalid(format!(
-            "acpee {REQUIRED_VERSION} is required. Install it with `brew install cristipufu/tap/acpee`."
-        ))
-    })?;
-    if accepted_version(&text) {
-        Ok(())
-    } else {
-        Err(invalid(format!(
-            "acpee {REQUIRED_VERSION} is required (found {}). Install it with `brew install cristipufu/tap/acpee`.",
-            text.trim()
-        )))
+    crate::process::output(program, &["--version"], STATUS_TIMEOUT)
+}
+
+fn compatible_binary() -> Option<PathBuf> {
+    let mut seen = Vec::new();
+    let mut push = |path: PathBuf| {
+        if is_executable(&path) && !seen.iter().any(|item: &PathBuf| item == &path) {
+            seen.push(path);
+        }
+    };
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            push(dir.join("acpee"));
+        }
     }
+    push(PathBuf::from("/opt/homebrew/bin/acpee"));
+    push(PathBuf::from("/usr/local/bin/acpee"));
+    seen.into_iter()
+        .find(|path| version_text(path).is_ok_and(|text| accepted_version(&text)))
+}
+
+fn brew_program() -> Option<PathBuf> {
+    for candidate in ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"] {
+        let path = PathBuf::from(candidate);
+        if is_executable(&path) {
+            return Some(path);
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let path = dir.join("brew");
+            if is_executable(&path) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn run_brew(args: &[&str]) -> Result<()> {
+    let brew = brew_program().ok_or_else(|| {
+        invalid("acpee is missing and Homebrew is not installed. Install Homebrew, then retry.")
+    })?;
+    let program = brew
+        .to_str()
+        .ok_or_else(|| invalid("Homebrew path is not valid UTF-8"))?;
+    crate::process::output_with(
+        program,
+        args,
+        &[
+            ("HOMEBREW_NO_AUTO_UPDATE", "1"),
+            ("HOMEBREW_NO_ENV_HINTS", "1"),
+            ("NONINTERACTIVE", "1"),
+        ],
+        BREW_TIMEOUT,
+    )?;
+    Ok(())
+}
+
+/// Uses an installed acpee at least 0.1.1. Installs it when missing, and upgrades
+/// an older install. A compatible binary is left as it is.
+pub fn ensure() -> Result<PathBuf> {
+    if let Some(path) = compatible_binary() {
+        return Ok(path);
+    }
+    let present = is_executable(&locate());
+    if present {
+        if run_brew(&["upgrade", "cristipufu/tap/acpee"]).is_err() {
+            run_brew(&["install", "cristipufu/tap/acpee"])?;
+        }
+    } else {
+        run_brew(&["install", "cristipufu/tap/acpee"])?;
+    }
+    compatible_binary().ok_or_else(|| {
+        invalid(
+            "acpee 0.1.1 or newer is required. `brew install cristipufu/tap/acpee` did not provide one.",
+        )
+    })
 }
 
 pub fn coordinator_path(state_dir: &Path, key: &str) -> Result<PathBuf> {

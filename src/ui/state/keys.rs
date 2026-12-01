@@ -288,9 +288,6 @@ impl super::AppState {
                     return UiEffect::Refresh;
                 }
             }
-            KeyEvent::Char('d') => {
-                return UiEffect::DockSidebar;
-            }
             KeyEvent::Char('c') => {
                 if let Some(item) = self.selected_item() {
                     if let Some(cmd) = &item.resume_command {
@@ -533,7 +530,6 @@ impl super::AppState {
                 UiEffect::None
             }
             HitTarget::TriggerScan => UiEffect::Refresh,
-            HitTarget::TriggerDockSidebar => UiEffect::DockSidebar,
             HitTarget::TriggerCopyCommand => {
                 if let Some(item) = self.selected_item()
                     && let Some(cmd) = &item.resume_command

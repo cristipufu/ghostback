@@ -181,7 +181,6 @@ pub enum HitTarget {
     ToggleHelp,
     TriggerRetrySelected,
     TriggerScan,
-    TriggerDockSidebar,
     TriggerCopyCommand,
     QuickSplitRight,
     QuickSplitDown,

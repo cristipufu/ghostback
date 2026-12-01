@@ -49,7 +49,7 @@ cargo build --release --locked
 ./target/release/graveyard --dock
 ```
 
-Coordinators need acpee 0.1.1. The published acpee bottle is Apple Silicon on macOS 26. Homebrew builds acpee from source on other supported Macs and Linux.
+Coordinators need acpee 0.1.1 or newer. Graveyard installs or upgrades it on launch when the installed copy is missing or too old. The published acpee bottle is Apple Silicon on macOS 26. Homebrew builds acpee from source on other supported Macs and Linux.
 
 ### Build from Source
 
@@ -177,7 +177,7 @@ Pass `--model` / `--effort` on the CLI, MCP arguments, or inline at the start of
 | `c` | Copy exact shell-quoted resume command to macOS clipboard |
 | `/` | Live fuzzy filter by project, git branch, agent, or conversation ID |
 | `a` / `s` / `g` / `w` | Toggle Agents-only (`a`), Saved sessions (`s`), Sidebar grouping (`g`), Scan (`w`) |
-| `d` / `?` / `q` | Dock sidebar (`d`), Help overlay (`?`), Close modal or quit (`q` / `Esc`) |
+| `?` / `q` | Help overlay (`?`), Close modal or quit (`q` / `Esc`) |
 
 ---
 
