@@ -25,6 +25,20 @@ fn status_json_becomes_sidebar_workers() {
     assert_eq!(workers[1].name, "reviewer");
     assert!(parse_status(r#"{"daemon":"stopped"}"#, "k").is_empty());
     assert!(parse_status("not json", "k").is_empty());
+    // acpee 0.2.0 does not say what a subagent runs with. A status that does is read.
+    assert_eq!(
+        (workers[0].model.as_deref(), workers[0].effort.as_deref()),
+        (None, None)
+    );
+    let named = parse_status(
+        r#"{"agents":[{"agent":{"id":"agt_2","name":"builder","profile_id":"codex",
+            "status":"running_turn","model":"gpt-5.4","effort":"high"}}]}"#,
+        "k",
+    );
+    assert_eq!(
+        (named[0].model.as_deref(), named[0].effort.as_deref()),
+        (Some("gpt-5.4"), Some("high"))
+    );
 }
 
 #[test]

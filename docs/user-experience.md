@@ -32,8 +32,12 @@ agent you used last.
 The coordinator opens in a pane to the right of the sidebar. It is a normal
 interactive session of that agent, with the acpee MCP available in that session
 only. Its subagents are headless; they appear as indented rows under it, with
-the tool each is running. A subagent that needs an answer shows `◆ waiting`.
-Answer it in the coordinator.
+the tool each is running and, at the end of the row, the agent it runs in. A
+subagent that needs an answer shows `◆ waiting`. Answer it in the coordinator.
+
+Select a coordinator to also see the model and effort of each subagent, on a
+dim line under it. That line appears when acpee's status names them; acpee
+0.2.0 does not yet, so today you see the agent only.
 
 Coordinators need acpee 0.1.1 or newer. If none is installed, Graveyard asks
 before running `brew install cristipufu/tap/acpee`, and the footer shows that

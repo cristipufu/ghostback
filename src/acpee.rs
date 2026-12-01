@@ -35,6 +35,10 @@ pub struct Subagent {
     pub current_tool: Option<String>,
     pub last_line: Option<String>,
     pub waiting: bool,
+    /// The model and reasoning effort it was started with, when acpee's status
+    /// names them. acpee 0.2.0 does not.
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -339,6 +343,8 @@ fn subagent_from_card(card: &Value, coordinator_key: &str) -> Option<Subagent> {
         waiting: card
             .get("pending_interrupt")
             .is_some_and(|value| !value.is_null()),
+        model: text_field(Some(agent), "model").map(|model| truncate_chars(&model, 40)),
+        effort: text_field(Some(agent), "effort").map(|effort| truncate_chars(&effort, 20)),
     })
 }
 

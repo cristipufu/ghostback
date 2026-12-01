@@ -11,6 +11,8 @@ use crate::sessions::Agent;
 
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const MIN_WIDTH: u16 = 20;
+/// What acpee's status gives for a subagent whose profile it does not name.
+const UNKNOWN_PROFILE: &str = "agent";
 const MIN_HEIGHT: u16 = 6;
 
 const HELP: [(&str, &str); 11] = [
@@ -110,6 +112,17 @@ enum Line<'a> {
     Title(&'a Coordinator),
     Detail(&'a Coordinator, String),
     Worker(&'a crate::acpee::Subagent, bool),
+    /// The model and effort of the subagent above it. The flag is true under the last one.
+    WorkerDetail(String, bool),
+}
+
+/// What a subagent runs with, when acpee reported it: `model · effort`.
+fn worker_detail(worker: &crate::acpee::Subagent) -> Option<String> {
+    match (worker.model.as_deref(), worker.effort.as_deref()) {
+        (Some(model), Some(effort)) => Some(format!("{model} · {effort}")),
+        (Some(only), None) | (None, Some(only)) => Some(only.to_owned()),
+        (None, None) => None,
+    }
 }
 
 fn detail_text(coordinator: &Coordinator) -> String {
@@ -137,6 +150,12 @@ fn lines<'a>(visible: &[&'a Coordinator], selected: Option<&str>, width: usize) 
         let last = coordinator.workers.len().saturating_sub(1);
         for (index, worker) in coordinator.workers.iter().enumerate() {
             out.push(Line::Worker(worker, index == last));
+            // The selected coordinator also says what each subagent runs with.
+            if selected == Some(coordinator.key.as_str())
+                && let Some(detail) = worker_detail(worker)
+            {
+                out.push(Line::WorkerDetail(detail, index == last));
+            }
         }
     }
     out
@@ -282,13 +301,15 @@ fn body(state: &mut AppState, canvas: &mut Canvas, top: u16, bottom: u16) {
             Line::Worker(worker, last) => {
                 let branch = if *last { "└" } else { "├" };
                 canvas.put(3, y, 1, branch, Style::DIM);
-                let used = canvas.put(
-                    5,
-                    y,
-                    width.saturating_sub(6) / 2,
-                    &worker.name,
-                    Style::PLAIN,
-                );
+                // The agent it runs in, at the right edge like a coordinator's.
+                // It is the first thing to go when the pane is narrow.
+                let right = if width >= 28 && worker.profile_id != UNKNOWN_PROFILE {
+                    canvas.put_right(width - 1, y, 9, &worker.profile_id, Style::DIM)
+                } else {
+                    width - 1
+                };
+                let room = right.saturating_sub(6);
+                let used = canvas.put(5, y, room * 3 / 5, &worker.name, Style::PLAIN);
                 let (text, style) = if worker.waiting {
                     ("◆ waiting".to_owned(), Style::fg(Color::YELLOW))
                 } else {
@@ -301,7 +322,13 @@ fn body(state: &mut AppState, canvas: &mut Canvas, top: u16, bottom: u16) {
                     )
                 };
                 let x = 6 + used;
-                canvas.put(x, y, width.saturating_sub(x + 1), &text, style);
+                canvas.put(x, y, right.saturating_sub(x + 1), &text, style);
+            }
+            Line::WorkerDetail(text, last) => {
+                if !*last {
+                    canvas.put(3, y, 1, "│", Style::DIM);
+                }
+                canvas.put(5, y, width.saturating_sub(6), text, Style::DIM);
             }
         }
     }

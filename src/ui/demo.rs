@@ -50,18 +50,28 @@ fn coordinator(sample: Sample) -> Coordinator {
     }
 }
 
-fn worker(coordinator: &Coordinator, name: &str, tool: Option<&str>, waiting: bool) -> Subagent {
+/// A sample subagent: its name, the agent, model and effort it runs with, and
+/// the tool it is running, or `None` when it is waiting for an answer.
+fn worker(
+    coordinator: &Coordinator,
+    name: &str,
+    runs: (&str, &str, &str),
+    tool: Option<&str>,
+) -> Subagent {
+    let (profile, model, effort) = runs;
     Subagent {
         id: format!("{}-{name}", coordinator.key),
         coordinator_key: coordinator.key.clone(),
         name: name.into(),
-        profile_id: "codex".into(),
+        profile_id: profile.into(),
         role: "builder".into(),
         status: "running_turn".into(),
         cwd: coordinator.cwd.display().to_string(),
         current_tool: tool.map(str::to_owned),
         last_line: None,
-        waiting,
+        waiting: tool.is_none(),
+        model: Some(model.into()),
+        effort: Some(effort.into()),
     }
 }
 
@@ -77,8 +87,13 @@ pub fn snapshot() -> Snapshot {
         slot: Some("g0-01"),
     });
     billing.workers = vec![
-        worker(&billing, "auth-builder", Some("Edit src/auth.rs"), false),
-        worker(&billing, "reviewer", None, true),
+        worker(
+            &billing,
+            "builder",
+            ("codex", "gpt-5.4", "high"),
+            Some("Edit src/auth.rs"),
+        ),
+        worker(&billing, "reviewer", ("claude", "Opus 5.5", "max"), None),
     ];
     Snapshot {
         coordinators: vec![

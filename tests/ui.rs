@@ -383,9 +383,49 @@ fn the_sidebar_fits_a_narrow_pane_without_cutting_its_own_text() {
     // The selected row shows its slot number; hidden rows show none.
     assert!(lines[2].starts_with("▌◆ api-gateway"));
     assert!(lines[2].ends_with(" 1"));
-    // Subagents hang under their coordinator.
-    assert!(text.contains("├ auth-builder"));
-    assert!(text.contains("└ reviewer ◆ waiting"));
+    // Subagents hang under their coordinator, each ending with the agent it runs in.
+    let builder = lines.iter().find(|line| line.contains("├ builder"));
+    assert!(
+        builder.is_some_and(|row| row.trim_end().ends_with("codex")),
+        "{text}"
+    );
+    let reviewer = lines.iter().find(|line| line.contains("└ reviewer"));
+    assert!(
+        reviewer.is_some_and(|row| row.contains("◆ waiting") && row.trim_end().ends_with("claude")),
+        "{text}"
+    );
+    // What they run with is shown only for the selected coordinator.
+    assert!(!text.contains("gpt-5.4"));
+}
+
+#[test]
+fn the_selected_coordinator_says_what_its_subagents_run_with() {
+    let mut state = state();
+    press(&mut state, &[ch('j')]);
+    let (_, text) = frame(&mut state, 33, 24);
+    let lines: Vec<&str> = text.lines().collect();
+    let builder = lines
+        .iter()
+        .position(|line| line.contains("├ builder"))
+        .unwrap();
+    assert!(lines[builder + 1].contains("│ gpt-5.4 · high"), "{text}");
+    let reviewer = lines
+        .iter()
+        .position(|line| line.contains("└ reviewer"))
+        .unwrap();
+    assert_eq!(lines[reviewer + 1].trim(), "Opus 5.5 · max", "{text}");
+    assert!(lines.iter().all(|line| text_width(line) <= 33), "{text}");
+    // A pane too narrow for everything drops the agent and keeps name and state.
+    let (_, narrow) = frame(&mut state, 24, 24);
+    assert!(
+        narrow.lines().all(|line| text_width(line) <= 24),
+        "{narrow}"
+    );
+    let row = narrow
+        .lines()
+        .find(|line| line.contains("builder"))
+        .unwrap();
+    assert!(!row.contains("codex"), "{narrow}");
 }
 
 #[test]
