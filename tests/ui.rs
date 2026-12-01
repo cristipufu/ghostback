@@ -516,10 +516,38 @@ fn empty_loading_and_problem_states_say_what_to_do() {
         coordinators: Vec::new(),
         notices: vec![graveyard::ui::model::WATCHER_DOWN.into()],
     });
-    let (_, empty) = frame(&mut state, 32, 12);
+    state.launch_dir = PathBuf::from("/srv/work/a-rather-long-directory-name/api-gateway");
+    let (_, empty) = frame(&mut state, 34, 16);
     assert!(empty.contains("no coordinators yet"));
-    assert!(empty.contains("n  start one here"));
+    // The one key that starts something, where it will start, and as what.
+    assert!(empty.contains("n  new coordinator"), "{empty}");
+    let place = empty
+        .lines()
+        .find(|line| line.trim_start().starts_with("in "))
+        .unwrap();
+    assert!(
+        place.ends_with("api-gateway") && place.contains('…'),
+        "{empty}"
+    );
+    assert!(empty.contains("as claude"), "{empty}");
+    // Then the few keys that matter next, in two columns.
+    assert!(
+        empty.contains("↵  show") && empty.contains("h  hide"),
+        "{empty}"
+    );
+    assert!(empty.lines().all(|line| text_width(line) <= 34), "{empty}");
     assert!(empty.contains("▲ watcher is not running"));
+    // A narrow pane stacks the keys and still cuts nothing off the edge.
+    let (_, narrow) = frame(&mut state, 22, 16);
+    assert!(narrow.contains("n  new coordinator"), "{narrow}");
+    assert!(
+        narrow.lines().all(|line| text_width(line) <= 22),
+        "{narrow}"
+    );
+    // A short pane shows what fits and does not draw over the footer.
+    let (_, short) = frame(&mut state, 34, 8);
+    assert!(short.contains("n  new coordinator"), "{short}");
+    assert!(short.lines().last().unwrap().contains("n new"), "{short}");
     assert!(!empty.contains("No matching terminals"));
     let (_, tiny) = frame(&mut state, 12, 3);
     assert!(tiny.contains("too small"));

@@ -237,7 +237,7 @@ fn body(state: &mut AppState, canvas: &mut Canvas, top: u16, bottom: u16) {
         };
         canvas.put(1, top + 1, width - 2, message, Style::DIM);
         if state.loaded && state.filter.is_empty() {
-            canvas.put(1, top + 3, width - 2, "n  start one here", Style::PLAIN);
+            first_steps(state, canvas, top + 3, bottom);
         }
         return;
     }
@@ -341,6 +341,68 @@ fn body(state: &mut AppState, canvas: &mut Canvas, top: u16, bottom: u16) {
         }
     }
     state.scroll = scroll;
+}
+
+/// What an empty sidebar shows: the one key that starts something, with where
+/// and as what it will start, then the few keys that matter once it has.
+fn first_steps(state: &AppState, canvas: &mut Canvas, top: u16, bottom: u16) {
+    let width = canvas.width;
+    let room = width.saturating_sub(5);
+    let directory = shorten_home(&state.launch_dir.to_string_lossy());
+    let mut y = top;
+    let mut line = |canvas: &mut Canvas, draw: &dyn Fn(&mut Canvas, u16)| {
+        if y < bottom {
+            draw(canvas, y);
+        }
+        y += 1;
+    };
+    let key = |canvas: &mut Canvas, x: u16, y: u16, key: &str, label: &str, strong: bool| {
+        canvas.put(x, y, 2, key, Style::BOLD);
+        let style = if strong { Style::PLAIN } else { Style::DIM };
+        canvas.put(x + 3, y, width.saturating_sub(x + 4), label, style);
+    };
+    line(canvas, &|canvas, y| {
+        key(canvas, 1, y, "n", "new coordinator", true)
+    });
+    line(canvas, &|canvas, y| {
+        canvas.put(4, y, 3, "in", Style::DIM);
+        let path = truncate_start(&directory, usize::from(room.saturating_sub(3)));
+        canvas.put(7, y, room.saturating_sub(3), &path, Style::PLAIN);
+    });
+    line(canvas, &|canvas, y| {
+        canvas.put(4, y, 3, "as", Style::DIM);
+        canvas.put(
+            7,
+            y,
+            room.saturating_sub(3),
+            state.last_agent.name(),
+            Style::PLAIN,
+        );
+    });
+    line(canvas, &|_, _| {});
+    // Two columns when there is room for them, one when there is not.
+    let pairs = [
+        (("↵", "show"), ("h", "hide")),
+        (("m", "grid"), ("x", "close")),
+        (("u", "next waiting"), ("?", "all keys")),
+    ];
+    if width >= 30 {
+        for (left, right) in pairs {
+            line(canvas, &|canvas, y| {
+                key(canvas, 1, y, left.0, left.1, false);
+                key(canvas, 18, y, right.0, right.1, false);
+            });
+        }
+    } else {
+        for (left, right) in pairs {
+            line(canvas, &|canvas, y| {
+                key(canvas, 1, y, left.0, left.1, false)
+            });
+            line(canvas, &|canvas, y| {
+                key(canvas, 1, y, right.0, right.1, false)
+            });
+        }
+    }
 }
 
 fn title_line(

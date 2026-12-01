@@ -73,7 +73,8 @@ pub struct Coordinator {
 
 /// The notice for a watcher that has not reported. The sidebar restarts the
 /// watcher by itself and shows this only when that did not help.
-pub const WATCHER_DOWN: &str = "watcher is not running, so conversations are not saved";
+/// It has to fit one line of a narrow pane.
+pub const WATCHER_DOWN: &str = "watcher is not running";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {

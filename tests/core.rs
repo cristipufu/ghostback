@@ -814,7 +814,7 @@ fn one_plain_frame_is_printed_when_output_is_not_a_terminal() {
     assert!(empty.status.success());
     let text = String::from_utf8(empty.stdout).unwrap();
     assert!(text.contains("no coordinators yet"));
-    assert!(text.contains("n  start one here"));
+    assert!(text.contains("n  new coordinator"));
     assert!(!text.contains('\x1b'));
     assert!(!root.path().join("state").exists());
 

@@ -14,6 +14,7 @@ Each section becomes the notes of that release.
 **New**
 
 - Grids up to `4×4`.
+- A clearer empty sidebar: the key that starts a coordinator, where it will start and as which agent, and the keys that matter next.
 - Setup runs by itself on the first launch. It asks nothing.
 
 **Under the hood**
