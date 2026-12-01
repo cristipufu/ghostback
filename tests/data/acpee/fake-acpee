@@ -1,0 +1,15 @@
+#!/bin/sh
+# A stand-in `acpee` for tests. A test runs it through a symbolic link in a
+# directory of its own. There it finds the version to report and one canned
+# reply per `teardown` call, and there it records how it was called.
+here=$(dirname "$0")
+if [ "$1" = "--version" ]; then
+  echo "acpee $(cat "$here/version")"
+  exit 0
+fi
+n=$(cat "$here/calls" 2>/dev/null || echo 0)
+echo $((n + 1)) > "$here/calls"
+echo "$*" >> "$here/args"
+[ -f "$here/reply-$n" ] || { echo 'no reply left' >&2; exit 9; }
+cat "$here/reply-$n"
+exit "$(cat "$here/status-$n")"

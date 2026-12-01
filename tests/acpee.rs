@@ -282,6 +282,11 @@ fn a_teardown_report_names_what_acpee_kept_and_why() {
 
 /// A stand-in `acpee` that prints canned replies, one per `teardown` call, and
 /// counts the calls. `replies` are `(exit status, standard output)`.
+///
+/// The program is the script checked in beside the reports, reached through a
+/// symbolic link in a directory of this stand-in's own. A test must not write
+/// a program and run it: on Linux that fails with "Text file busy" whenever
+/// another test forks while the file is still open for writing.
 #[cfg(unix)]
 struct FakeAcpee {
     root: tempfile::TempDir,
@@ -290,8 +295,8 @@ struct FakeAcpee {
 #[cfg(unix)]
 impl FakeAcpee {
     fn new(version: &str, replies: &[(i32, &str)]) -> Self {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("version"), version).unwrap();
         for (index, (status, body)) in replies.iter().enumerate() {
             std::fs::write(root.path().join(format!("reply-{index}")), body).unwrap();
             std::fs::write(
@@ -300,17 +305,11 @@ impl FakeAcpee {
             )
             .unwrap();
         }
-        let here = root.path().display();
-        let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'acpee {version}'; exit 0; fi\n\
-             n=$(cat '{here}/calls' 2>/dev/null || echo 0)\necho $((n + 1)) > '{here}/calls'\n\
-             echo \"$*\" >> '{here}/args'\n\
-             [ -f '{here}/reply-'$n ] || {{ echo 'no reply left' >&2; exit 9; }}\n\
-             cat '{here}/reply-'$n\nexit \"$(cat '{here}/status-'$n)\"\n"
-        );
-        let path = root.path().join("acpee");
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/acpee/fake-acpee"),
+            root.path().join("acpee"),
+        )
+        .unwrap();
         Self { root }
     }
 
