@@ -31,6 +31,9 @@ use crate::{Result, files, native};
 const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h";
 const LEAVE: &[u8] = b"\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l\x1b[0m";
 const SPINNER_STEP: Duration = Duration::from_millis(120);
+/// How long the watcher may stay quiet before the sidebar says so and restarts it.
+const WATCHER_GRACE: Duration = Duration::from_secs(10);
+const WATCHER_RETRY: Duration = Duration::from_secs(30);
 const REFRESH_EVERY: Duration = Duration::from_millis(1500);
 
 static ORIGINAL: OnceLock<libc::termios> = OnceLock::new();
@@ -319,12 +322,39 @@ pub fn run(
         std::thread::spawn(move || {
             let mut last: Option<Snapshot> = None;
             let mut pass = 0usize;
+            let mut watcher_down: Option<Instant> = None;
+            let mut watcher_restarted: Option<Instant> = None;
             loop {
                 // Subagent status costs one `acpee` run per coordinator, so it is read
                 // on every other pass and carried over in between.
                 let with_workers = pass.is_multiple_of(2);
                 pass += 1;
                 let mut snapshot = model::collect(&reader.store, &reader.surfaces(), with_workers);
+                // The watcher needs a moment to report after it starts, so a
+                // watcher that only just went quiet is not worth a line. One that
+                // stays down is started again from here, and mentioned.
+                match snapshot
+                    .notices
+                    .iter()
+                    .position(|notice| notice == model::WATCHER_DOWN)
+                {
+                    None => watcher_down = None,
+                    Some(index) => {
+                        let since = *watcher_down.get_or_insert_with(Instant::now);
+                        if since.elapsed() < WATCHER_GRACE {
+                            snapshot.notices.remove(index);
+                        } else if watcher_restarted.is_none_or(|at| at.elapsed() >= WATCHER_RETRY) {
+                            watcher_restarted = Some(Instant::now());
+                            if let Ok(home) = crate::runtime_env::home() {
+                                let _ = crate::install::ensure_watcher(
+                                    &home,
+                                    &reader.store.directory,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                }
                 if !with_workers && let Some(previous) = &last {
                     for coordinator in &mut snapshot.coordinators {
                         if let Some(before) = previous.find(&coordinator.key) {
@@ -500,9 +530,11 @@ pub fn run(
             if let Some(effect) = state.handle(event, hit) {
                 state.busy = Some(effect.label());
                 pending_jobs += 1;
+                // A change of grid size is carried by the effect itself. Every
+                // effect is told the size the panes have now.
                 let _ = jobs.send(Job {
                     effect: Some(effect),
-                    layout: state.layout,
+                    layout: before.1,
                 });
             }
             if before != (state.last_agent, state.layout) {

@@ -19,15 +19,17 @@ pub enum GridLayout {
     TwoRows,
     Grid2x2,
     Grid3x3,
+    Grid4x4,
 }
 
 impl GridLayout {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Single,
         Self::TwoCols,
         Self::TwoRows,
         Self::Grid2x2,
         Self::Grid3x3,
+        Self::Grid4x4,
     ];
 
     /// Rows, then columns.
@@ -38,6 +40,7 @@ impl GridLayout {
             Self::TwoRows => (2, 1),
             Self::Grid2x2 => (2, 2),
             Self::Grid3x3 => (3, 3),
+            Self::Grid4x4 => (4, 4),
         }
     }
 
@@ -53,6 +56,7 @@ impl GridLayout {
             Self::TwoRows => "2×1",
             Self::Grid2x2 => "2×2",
             Self::Grid3x3 => "3×3",
+            Self::Grid4x4 => "4×4",
         }
     }
 
@@ -62,7 +66,8 @@ impl GridLayout {
             Self::TwoCols => Self::TwoRows,
             Self::TwoRows => Self::Grid2x2,
             Self::Grid2x2 => Self::Grid3x3,
-            Self::Grid3x3 => Self::Single,
+            Self::Grid3x3 => Self::Grid4x4,
+            Self::Grid4x4 => Self::Single,
         }
     }
 
@@ -75,7 +80,7 @@ impl GridLayout {
         Self::ALL
             .into_iter()
             .find(|layout| layout.cells() >= panes)
-            .unwrap_or(Self::Grid3x3)
+            .unwrap_or(Self::Grid4x4)
     }
 }
 
@@ -443,8 +448,14 @@ impl AppState {
                     });
                 }
                 Key::Char('m') => {
+                    // The size changes at once, so a second press moves on from
+                    // it instead of asking for the same one again.
                     let next = self.layout.next();
-                    return self.effect(Effect::Grid(next));
+                    let effect = self.effect(Effect::Grid(next));
+                    if effect.is_some() {
+                        self.layout = next;
+                    }
+                    return effect;
                 }
                 Key::Char('u' | ' ') => match self.next_attention() {
                     Some(key) => return self.effect(Effect::Show(key)),

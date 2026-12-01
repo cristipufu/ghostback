@@ -198,7 +198,10 @@ fn doctor(store: &Store) -> Vec<Check> {
     checks.push(if watcher_alive(store) {
         Check::pass("watcher", "running")
     } else {
-        Check::fail("watcher", "not running. Run graveyard setup.")
+        Check::fail(
+            "watcher",
+            "not running. Opening graveyard restarts it; graveyard setup repairs it.",
+        )
     });
     checks.push(match acpee::find() {
         Some(path) => Check::pass("acpee", path.display().to_string()),
@@ -331,7 +334,10 @@ fn status(store: &Store, as_json: bool, out: &mut impl Write) -> Result<i32> {
             writeln!(out, "unreadable {key}: {reason}")?;
         }
         if !alive {
-            writeln!(out, "watcher is not running. Run graveyard setup.")?;
+            writeln!(
+                out,
+                "watcher is not running. Opening graveyard restarts it; graveyard setup repairs it."
+            )?;
         }
         for (key, value) in &health {
             let routine = matches!(value.as_str(), "captured" | "running")
@@ -420,10 +426,10 @@ fn print_plan(plan: &[install::Planned], out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-/// Makes sure setup has run before the sidebar opens. The first time, it shows
-/// what it will touch and asks. A failure here is a notice, not a reason to
-/// keep the sidebar closed.
-fn prepare(store: &Store, out: &mut impl Write) -> Option<(String, bool)> {
+/// Makes sure setup has run before the sidebar opens. It runs by itself, the
+/// first time and after every upgrade, and asks nothing. A failure here is a
+/// notice, not a reason to keep the sidebar closed.
+fn prepare(store: &Store) -> Option<(String, bool)> {
     if !cfg!(target_os = "macos") {
         return None;
     }
@@ -434,34 +440,6 @@ fn prepare(store: &Store, out: &mut impl Write) -> Option<(String, bool)> {
         return None;
     }
     let first_time = !store.directory.join("install.json").is_file();
-    if first_time {
-        let plan = setup_options(store, true, false).and_then(|options| install::setup(&options));
-        let plan = match plan {
-            Ok(plan) => plan,
-            Err(error) => return Some((format!("setup is needed, but cannot run: {error}"), true)),
-        };
-        let asked = (|| -> Result<bool> {
-            writeln!(out, "Graveyard needs a one-time setup. It will:")?;
-            print_plan(&plan, out)?;
-            write!(out, "Proceed? [Y/n] ")?;
-            out.flush()?;
-            let mut answer = String::new();
-            // End of input is not consent, and neither is anything but a yes.
-            if io::stdin().read_line(&mut answer)? == 0 {
-                return Ok(false);
-            }
-            Ok(matches!(
-                answer.trim().to_ascii_lowercase().as_str(),
-                "" | "y" | "yes"
-            ))
-        })();
-        if !matches!(asked, Ok(true)) {
-            return Some((
-                "setup was skipped, so conversations are not captured. Run graveyard setup.".into(),
-                true,
-            ));
-        }
-    }
     match setup_options(store, false, true).and_then(|options| install::setup(&options)) {
         Ok(_) if first_time => Some(("setup is complete".into(), false)),
         Ok(_) => None,
@@ -490,7 +468,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<i32> {
             return Ok(0);
         }
         let terminals: Arc<dyn terminal::Terminals> = Arc::from(terminal::host()?);
-        let notice = prepare(&store, out);
+        let notice = prepare(&store);
         ui::run(&store, &options, Some(terminals), notice, out)?;
         return Ok(0);
     };

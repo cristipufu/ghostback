@@ -117,6 +117,13 @@ fn every_action_names_its_session_by_key() {
         press(&mut state, &[ch('m')]),
         [Effect::Grid(GridLayout::Grid3x3)]
     );
+    // The size shows at once, so a second press moves on instead of repeating it.
+    assert_eq!(state.layout, GridLayout::Grid3x3);
+    assert_eq!(
+        press(&mut state, &[ch('m')]),
+        [Effect::Grid(GridLayout::Grid4x4)]
+    );
+    state.layout = GridLayout::Grid2x2;
     // A slot the grid does not have is refused with a reason, not sent to the worker.
     assert!(press(&mut state, &[ch('9')]).is_empty());
     assert!(state.toast.as_ref().unwrap().text.contains("no slot 9"));
@@ -331,9 +338,12 @@ fn grid_layouts_parse_fit_and_cycle() {
     assert_eq!(GridLayout::fitting(0), GridLayout::Single);
     assert_eq!(GridLayout::fitting(2), GridLayout::TwoCols);
     assert_eq!(GridLayout::fitting(3), GridLayout::Grid2x2);
-    assert_eq!(GridLayout::fitting(40), GridLayout::Grid3x3);
-    assert_eq!(GridLayout::Grid3x3.next(), GridLayout::Single);
-    assert_eq!(GridLayout::parse("4×4"), None);
+    assert_eq!(GridLayout::fitting(10), GridLayout::Grid4x4);
+    assert_eq!(GridLayout::fitting(40), GridLayout::Grid4x4);
+    assert_eq!(GridLayout::Grid3x3.next(), GridLayout::Grid4x4);
+    assert_eq!(GridLayout::Grid4x4.next(), GridLayout::Single);
+    assert_eq!(GridLayout::Grid4x4.cells(), 16);
+    assert_eq!(GridLayout::parse("5×5"), None);
 }
 
 #[test]
@@ -504,7 +514,7 @@ fn empty_loading_and_problem_states_say_what_to_do() {
     assert!(loading.contains("loading"));
     state.apply_snapshot(Snapshot {
         coordinators: Vec::new(),
-        notices: vec!["watcher is not running; run graveyard setup".into()],
+        notices: vec![graveyard::ui::model::WATCHER_DOWN.into()],
     });
     let (_, empty) = frame(&mut state, 32, 12);
     assert!(empty.contains("no coordinators yet"));

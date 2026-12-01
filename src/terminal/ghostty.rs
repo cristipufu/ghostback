@@ -4,7 +4,7 @@
 //! apart, because Ghostty can drop an event that arrives while it is still
 //! laying out the previous split.
 
-use super::applescript::{CLOSE_SCRIPT, FOCUS_SCRIPT, GRID_SCRIPT, TITLE_SCRIPT};
+use super::applescript::{CLOSE_SCRIPT, FOCUS_SCRIPT, GRID_SCRIPT, RESIZE_SCRIPT, TITLE_SCRIPT};
 use super::{Grid, Surface, Terminals, parse_inventory, validate_grid, validate_title};
 use crate::{Error, FaultKind, Result, fault, invalid, process};
 use std::sync::Mutex;
@@ -13,8 +13,6 @@ use uuid::Uuid;
 
 /// The name override shown on the sidebar pane.
 pub const SIDEBAR_TITLE: &str = "graveyard";
-/// Columns are sized by Ghostty in points; this is the sidebar's width.
-const SIDEBAR_WIDTH: &str = "260";
 const OSASCRIPT: &str = "/usr/bin/osascript";
 
 pub struct Ghostty {
@@ -118,7 +116,6 @@ impl Terminals for Ghostty {
             "--".to_owned(),
             grid.sidebar.to_string(),
             SIDEBAR_TITLE.to_owned(),
-            SIDEBAR_WIDTH.to_owned(),
             grid.rows.to_string(),
             grid.cols.to_string(),
             grid.stale.len().to_string(),
@@ -142,5 +139,25 @@ impl Terminals for Ghostty {
             .lines()
             .filter_map(|line| Uuid::parse_str(line.trim()).ok())
             .collect())
+    }
+
+    fn resize(&self, id: Uuid, points: i32) -> Result<()> {
+        if points == 0 {
+            return Ok(());
+        }
+        let direction = if points > 0 { "right" } else { "left" };
+        self.pace(Duration::from_millis(40));
+        self.run(
+            &[
+                "-e",
+                RESIZE_SCRIPT,
+                "--",
+                &id.to_string(),
+                direction,
+                &points.unsigned_abs().min(4_000).to_string(),
+            ],
+            Duration::from_secs(10),
+        )?;
+        Ok(())
     }
 }

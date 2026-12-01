@@ -65,7 +65,7 @@ Each subagent row ends with the agent it runs in. Select its coordinator to see 
 | <kbd>1</kbd> – <kbd>9</kbd> | Put it in that grid slot |
 | <kbd>h</kbd> | Hide its pane. It keeps running |
 | <kbd>u</kbd> | Next one that needs you |
-| <kbd>m</kbd> | Grid: `1×1` `1×2` `2×1` `2×2` `3×3` |
+| <kbd>m</kbd> | Grid: `1×1` `1×2` `2×1` `2×2` `3×3` `4×4` |
 | <kbd>r</kbd> | Resume a saved or failed one |
 | <kbd>x</kbd> | Close it and stop the agent |
 | <kbd>/</kbd> <kbd>?</kbd> <kbd>q</kbd> | Filter · all keys · quit |

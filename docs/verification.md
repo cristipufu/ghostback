@@ -14,7 +14,7 @@ cargo test --locked
 node --test tests/bridges.mjs
 ```
 
-- 199 Rust tests and 2 Node tests pass on macOS. They also pass when run from
+- 201 Rust tests and 2 Node tests pass on macOS. They also pass when run from
   inside a Graveyard coordinator: every test clears the ambient `GRAVEYARD_*`
   variables and uses a temporary state directory.
 - The release executable is about 2.8 MiB, under the 10 MiB budget CI enforces
@@ -108,31 +108,45 @@ application involved:
 - Storage: concurrent writers in threads and processes; a writer killed
   mid-transaction; a corrupt database and a future schema are left intact.
 
+## Run against Ghostty
+
+These were run on Ghostty 1.4.0, in a scratch tab, touching only panes the run
+itself created.
+
+- **Every script.** Building 2×2, 3×3 and 4×4 grids, rebuilding with the old
+  panes closed, title, focus, close and resize, each with pane IDs in the lower
+  case Graveyard passes them in. This is the run that found panes could not
+  open: Ghostty resolves a pane reference by the exact text of its ID.
+- **The whole flow.** The real sidebar with a throwaway home and state
+  directory and a stand-in agent, driven with real keys: start a coordinator and
+  see its pane open beside the sidebar, start a second, cycle the grid through
+  every size, hide, show, close both, quit. Nothing was left running.
+- **The sidebar's width.** 34 columns after every one of those steps. Before
+  the fix it was 57 columns in most layouts and 27 in single-row ones.
+- **Timing.** From key to pane ready: about 2.6 s for a launch and 2 to 4 s for
+  a change of grid size.
+
 ## Checked by hand
 
-- The four AppleScript sources compile against Ghostty's scripting dictionary
-  (`osacompile`). They were not run.
-- The sidebar was driven in a private pty at 33 columns. With two spinners
+- The sidebar was also driven in a private pty at 33 columns. With two spinners
   animating it writes about 1.4 KB a second and uses about 0.1% of one core.
 - `pgrep -x ghostty` run from inside Ghostty finds nothing, because `pgrep`
   skips its own ancestors. The code no longer uses it.
 
 ## Not verified
 
-These need a person at a real Ghostty window. None of them was run:
+None of these was run:
 
-- Building, rearranging and closing the grid through Ghostty's AppleScript
-  interface, including the sidebar width after a rebuild.
+- A real agent of each kind as a coordinator: hook capture, the turn state
+  Claude Code's hooks report, resume after a reboot, and the acpee wiring. The
+  runs above use a stand-in that calls no hook.
+- A subagent's model and effort from a live acpee worker. The record shape was
+  taken from acpee 0.2.1's source and its own tests.
 - That Ghostty shows the notification Graveyard asks for when a coordinator
   starts waiting.
-- A real agent of each kind as a coordinator: launch, hook capture, resume
-  after a reboot, and the acpee wiring. The tests use a stand-in for Claude
-  Code only.
-- Claude Code's `Stop` and `Notification` hooks firing as the tests assume.
-- The first-run setup prompt, the LaunchAgent under launchd, and macOS
-  Automation permission being granted, denied or revoked.
+- First-time setup on a real account, the LaunchAgent starting under launchd,
+  and macOS Automation permission being denied or revoked.
 - Installing acpee through Homebrew from the sidebar.
-- Upgrading an installation made by an earlier version on a real account.
 
 `examples/launch_agent_e2e.rs` starts the watcher under a temporary launchd
 job. It is opt-in and was not run for this document.

@@ -59,9 +59,15 @@ Policy modules (`sessions`, `lifecycle`, `agents`, `activity`, `watch::judge`,
 decisions, and they are tested without a process or a terminal.
 
 Nothing outside `terminal` names a terminal application. The sidebar reaches
-the terminal through five operations: list panes, focus one, close one, title
-one, and build a grid beside the sidebar. Tests substitute a recording
-implementation.
+the terminal through six operations: list panes, focus one, close one, title
+one, build a grid beside the sidebar, and move a pane's edge. Tests substitute
+a recording implementation.
+
+A pane ID taken from outside is only ever compared with the IDs the terminal
+reports. Ghostty resolves a reference by the exact text of the ID, in its own
+letter case, so every script finds the pane first and then uses the ID Ghostty
+gave. The sidebar's width is not assumed either: after a grid is built the
+sidebar measures its own pane and moves the edge until it is 34 columns.
 
 ## Sessions
 

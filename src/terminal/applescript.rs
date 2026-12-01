@@ -3,6 +3,11 @@
 //! Each script addresses terminals by the exact ID it was given. None of them
 //! falls back to "the front window" or "the first terminal": a stale ID is an
 //! error the caller reports, never a reason to act on some other pane.
+//!
+//! An ID from `argv` is only ever compared, never used to build a reference.
+//! Ghostty writes its IDs in upper case and resolves `terminal id "…"` by exact
+//! text, while a comparison in AppleScript ignores case. So every script finds
+//! the terminal first and then works with the ID Ghostty itself reported.
 
 pub const FOCUS_SCRIPT: &str = r#"on run argv
     set targetId to item 1 of argv
@@ -76,19 +81,18 @@ pub const CLOSE_SCRIPT: &str = r#"on run argv
     end tell
 end run"#;
 
-/// Arguments: sidebar id, sidebar title, sidebar width, rows, columns, the
-/// number of stale panes, that many pane ids, then `cwd title command` per cell
-/// in row-major order. A cell with an empty command ends its row.
+/// Arguments: sidebar id, sidebar title, rows, columns, the number of stale
+/// panes, that many pane ids, then `cwd title command` per cell in row-major
+/// order. A cell with an empty command ends its row.
 ///
 /// Only the listed stale panes are closed. Other panes in the tab are left alone.
 pub const GRID_SCRIPT: &str = r#"on run argv
     set sideId to item 1 of argv
     set sideTitle to item 2 of argv
-    set sideWidth to item 3 of argv
-    set rowCount to (item 4 of argv) as integer
-    set colCount to (item 5 of argv) as integer
-    set staleCount to (item 6 of argv) as integer
-    set cellBase to 6 + staleCount
+    set rowCount to (item 3 of argv) as integer
+    set colCount to (item 4 of argv) as integer
+    set staleCount to (item 5 of argv) as integer
+    set cellBase to 5 + staleCount
     tell application "Ghostty"
         if not running then error "Ghostty is not running"
         if sideId is "" then error "The sidebar terminal is unknown"
@@ -100,6 +104,7 @@ pub const GRID_SCRIPT: &str = r#"on run argv
                     if (id of trm as text) is sideId then
                         set winId to (id of w as text)
                         set tabId to (id of tb as text)
+                        set sideId to (id of trm as text)
                         exit repeat
                     end if
                 end repeat
@@ -112,11 +117,20 @@ pub const GRID_SCRIPT: &str = r#"on run argv
         activate window (window id winId)
         select tab (tab id tabId of window id winId)
         repeat with i from 1 to staleCount
-            set staleId to (item (6 + i) of argv) as text
+            set staleId to (item (5 + i) of argv) as text
             if staleId is not sideId then
-                try
-                    close (terminal id staleId)
-                end try
+                set foundId to ""
+                repeat with trm in terminals
+                    if (id of trm as text) is staleId then
+                        set foundId to (id of trm as text)
+                        exit repeat
+                    end if
+                end repeat
+                if foundId is not "" then
+                    try
+                        close (terminal id foundId)
+                    end try
+                end if
             end if
         end repeat
         if sideTitle is not "" then
@@ -179,8 +193,26 @@ pub const GRID_SCRIPT: &str = r#"on run argv
         if (count of rowFirstIds) > 0 then
             perform action "equalize_splits" on (terminal id (item 1 of rowFirstIds))
         end if
-        perform action ("resize_split:left," & sideWidth) on (terminal id sideId)
         focus (terminal id sideId)
         return outLines
+    end tell
+end run"#;
+
+/// Arguments: a pane id, a direction (`left` or `right`), and a distance in
+/// points. Moves the edge of that pane's split in that direction.
+pub const RESIZE_SCRIPT: &str = r#"on run argv
+    set targetId to item 1 of argv
+    set direction to item 2 of argv
+    set distance to (item 3 of argv) as integer
+    if direction is not "left" and direction is not "right" then error "Unknown direction"
+    tell application "Ghostty"
+        if not running then error "Ghostty is not running"
+        repeat with trm in terminals
+            if (id of trm as text) is targetId then
+                perform action ("resize_split:" & direction & "," & distance) on trm
+                return (id of trm as text)
+            end if
+        end repeat
+        error "Terminal is no longer open in Ghostty"
     end tell
 end run"#;

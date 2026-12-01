@@ -67,6 +67,8 @@ pub trait Terminals: Send + Sync {
     fn set_title(&self, id: Uuid, title: &str) -> Result<()>;
     /// Builds the grid and returns the new panes in row-major order.
     fn apply_grid(&self, grid: &Grid) -> Result<Vec<Uuid>>;
+    /// Moves the right edge of a pane by `points`. A positive distance widens it.
+    fn resize(&self, id: Uuid, points: i32) -> Result<()>;
 }
 
 /// The terminal application this process is running in.
@@ -120,8 +122,8 @@ pub fn match_surface(rows: &[Surface], tty: &str) -> Result<Uuid> {
 }
 
 pub(crate) fn validate_grid(grid: &Grid) -> Result<()> {
-    if !(1..=3).contains(&grid.rows) || !(1..=3).contains(&grid.cols) {
-        return Err(invalid("grid dimensions must be between 1x1 and 3x3"));
+    if !(1..=4).contains(&grid.rows) || !(1..=4).contains(&grid.cols) {
+        return Err(invalid("grid dimensions must be between 1x1 and 4x4"));
     }
     let capacity = usize::from(grid.rows) * usize::from(grid.cols);
     if grid.cells.is_empty() || grid.cells.len() > capacity {

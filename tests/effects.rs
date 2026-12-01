@@ -26,7 +26,12 @@ struct RecordingTerminal {
     calls: Mutex<Vec<String>>,
     grids: Mutex<Vec<Grid>>,
     fail: Mutex<Option<String>>,
+    /// When set, a resize moves the simulated sidebar by this many points a column.
+    points_per_column: Mutex<Option<f64>>,
 }
+
+/// The simulated sidebar width, for the one test that sizes it.
+static SIDEBAR_WIDTH: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 impl RecordingTerminal {
     fn with_panes(panes: &[(u128, &str)]) -> Arc<Self> {
@@ -97,6 +102,19 @@ impl Terminals for RecordingTerminal {
             .map(|index| Uuid::from_u128(9_000 + index as u128))
             .collect())
     }
+
+    fn resize(&self, id: Uuid, points: i32) -> Result<()> {
+        self.check()?;
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("resize {id} {points}"));
+        if let Some(per_column) = *self.points_per_column.lock().unwrap() {
+            let columns = (f64::from(points) / per_column).round() as i32;
+            SIDEBAR_WIDTH.fetch_add(columns, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(())
+    }
 }
 
 const SIDEBAR: u128 = 500;
@@ -112,6 +130,8 @@ fn context(sandbox: &Sandbox, terminal: &Arc<RecordingTerminal>) -> Context {
     context.shell = test_shell();
     context.find_acpee = || Some(PathBuf::from("/nonexistent/acpee"));
     context.install_acpee = || Err(invalid("the test never installs acpee"));
+    // Tests do not run in a terminal whose width means anything.
+    context.width = || None;
     context
 }
 
@@ -264,7 +284,8 @@ fn rebuilding_the_grid_replaces_only_graveyards_own_panes() {
     viewport(&sandbox, "g0000000001-00", &a, "/dev/ttys011");
     let ctx = context(&sandbox, &terminal);
     let outcome = effects::execute(&ctx, GridLayout::Single, &Effect::Grid(GridLayout::TwoCols));
-    assert_eq!(outcome.layout, Some(GridLayout::TwoCols));
+    // The interface already shows the new size; nothing has to be taken back.
+    assert_eq!(outcome.layout, None);
     assert!(!outcome.error, "{outcome:?}");
     assert!(outcome.message.unwrap().contains("1 hidden"));
     let grid = terminal.grids.lock().unwrap()[0].clone();
@@ -431,7 +452,8 @@ fn a_terminal_failure_is_reported_and_leaves_sessions_alone() {
     let outcome = effects::execute(&ctx, GridLayout::Single, &Effect::Grid(GridLayout::Grid2x2));
     assert!(outcome.error);
     assert!(outcome.message.unwrap().contains("blocked automation"));
-    assert_eq!(outcome.layout, None);
+    // The interface goes back to the size the panes still have.
+    assert_eq!(outcome.layout, Some(GridLayout::Single));
     assert!(runtime::live_pty(sandbox.state(), &key).is_some());
 }
 
@@ -494,4 +516,63 @@ fn opening_the_sidebar_resumes_what_did_not_survive() {
     );
     // Opening it again finds nothing left to resume.
     assert_eq!(effects::startup(&ctx).message, None);
+}
+
+#[test]
+fn the_sidebar_is_measured_and_brought_to_its_own_width() {
+    use std::sync::atomic::Ordering;
+    let sandbox = Sandbox::new();
+    let key = sleeper(&sandbox, 1);
+    let fit = |start: i32, per_column: Option<f64>| {
+        let terminal = RecordingTerminal::with_panes(&[(SIDEBAR, SIDEBAR_TTY)]);
+        *terminal.points_per_column.lock().unwrap() = per_column;
+        SIDEBAR_WIDTH.store(start, Ordering::SeqCst);
+        let mut ctx = context(&sandbox, &terminal);
+        ctx.width = || u16::try_from(SIDEBAR_WIDTH.load(Ordering::SeqCst)).ok();
+        let outcome = effects::execute(&ctx, GridLayout::Single, &Effect::Show(key.clone()));
+        assert!(!outcome.error, "{outcome:?}");
+        // Each run starts from a clean slate: the pane it made is forgotten.
+        runtime::close_all_viewports(sandbox.state()).unwrap();
+        let resizes: Vec<i32> = terminal
+            .calls()
+            .iter()
+            .filter_map(|call| call.strip_prefix(&format!("resize {} ", Uuid::from_u128(SIDEBAR))))
+            .map(|points| points.parse().unwrap())
+            .collect();
+        (SIDEBAR_WIDTH.load(Ordering::SeqCst), resizes)
+    };
+    // Too wide, and a column is as far as guessed: one move is enough.
+    let (width, moves) = fit(57, Some(8.4));
+    assert_eq!((width, moves.len()), (34, 1));
+    assert!(moves[0] < 0);
+    // A larger font: the first move falls short, and the next one uses what it learned.
+    let (width, moves) = fit(88, Some(14.0));
+    assert!((33..=35).contains(&width), "{width} after {moves:?}");
+    assert_eq!(moves.len(), 2);
+    // Too narrow: it is widened.
+    let (width, moves) = fit(13, Some(8.4));
+    assert_eq!(width, 34);
+    assert!(moves[0] > 0);
+    // Already right: nothing is moved.
+    assert_eq!(fit(34, Some(8.4)), (34, Vec::new()));
+    // A terminal that does not move the edge is asked once and then left alone.
+    let (width, moves) = fit(57, None);
+    assert_eq!((width, moves.len()), (57, 1));
+}
+
+#[test]
+fn a_grid_size_that_cannot_be_built_names_the_size_to_go_back_to() {
+    let sandbox = Sandbox::new();
+    sleeper(&sandbox, 1);
+    let terminal = RecordingTerminal::with_panes(&[(SIDEBAR, SIDEBAR_TTY)]);
+    let ctx = context(&sandbox, &terminal);
+    ctx.refresh_surfaces().unwrap();
+    *terminal.fail.lock().unwrap() = Some("the terminal said no".into());
+    let outcome = effects::execute(
+        &ctx,
+        GridLayout::TwoCols,
+        &Effect::Grid(GridLayout::Grid4x4),
+    );
+    assert!(outcome.error);
+    assert_eq!(outcome.layout, Some(GridLayout::TwoCols));
 }

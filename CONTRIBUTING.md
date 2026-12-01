@@ -62,6 +62,12 @@ the repository settings after regenerating it.
 - A step that fails is reported with its reason. Do not discard a `Result`
   unless the comment beside it says why the outcome cannot matter.
 
+## Releases
+
+Add a section for the version to `CHANGELOG.md` before tagging. CI publishes it
+as the release notes and refuses a tag that has none. Keep it short: what was
+fixed, what is new, in plain sentences.
+
 ## What a useful change includes
 
 - A clear trigger and the expected outcome.

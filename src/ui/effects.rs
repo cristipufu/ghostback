@@ -34,6 +34,8 @@ pub struct Context {
     pub surfaces: Mutex<Vec<Surface>>,
     /// The pane the sidebar runs in, once the inventory has shown it.
     pub sidebar: Mutex<Option<Uuid>>,
+    /// How many columns the sidebar's own pane has right now.
+    pub width: fn() -> Option<u16>,
 }
 
 /// What an effect did, for the interface to show.
@@ -43,7 +45,7 @@ pub struct Outcome {
     pub error: bool,
     /// Select this coordinator.
     pub select: Option<String>,
-    /// The grid layout now in effect.
+    /// The grid layout to go back to, after a change of layout that failed.
     pub layout: Option<GridLayout>,
     /// The launch needs acpee, which is not installed. Ask before installing.
     pub needs_acpee: Option<LaunchRequest>,
@@ -83,6 +85,7 @@ impl Context {
             tty,
             surfaces: Mutex::new(Vec::new()),
             sidebar: Mutex::new(None),
+            width: own_width,
         }
     }
 
@@ -128,6 +131,55 @@ impl Context {
             .filter(|label| !label.is_empty())
             .or_else(|| Launch::load(self.state_dir(), key).map(|launch| launch.label()))
             .unwrap_or_else(|| "session".into())
+    }
+}
+
+/// The columns of this process's own terminal.
+fn own_width() -> Option<u16> {
+    let mut size = libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: TIOCGWINSZ writes only into the stack-allocated winsize.
+    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } == 0;
+    (ok && size.ws_col > 0).then_some(size.ws_col)
+}
+
+/// The width the sidebar is drawn for.
+const SIDEBAR_COLUMNS: u16 = 34;
+
+/// Brings the sidebar back to its own width after the grid was rebuilt.
+///
+/// The terminal sizes new splits by its own rules, and the result differs from
+/// one layout to the next. So the width is measured and corrected, and each
+/// correction teaches how far one column is. A few rounds at most; a terminal
+/// that does not move the edge is left as it is.
+fn fit_sidebar(ctx: &Context, sidebar: Uuid) {
+    // Points per column: a first guess for a 14 point monospace font.
+    let mut per_column = 8.4_f64;
+    for _ in 0..4 {
+        let Some(now) = (ctx.width)() else {
+            return;
+        };
+        let extra = i32::from(now) - i32::from(SIDEBAR_COLUMNS);
+        if extra.abs() <= 1 {
+            return;
+        }
+        let points = (f64::from(extra) * per_column).round() as i32;
+        if points == 0 || ctx.terminals.resize(sidebar, -points).is_err() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(140));
+        let Some(after) = (ctx.width)() else {
+            return;
+        };
+        let moved = i32::from(now) - i32::from(after);
+        if moved == 0 || moved.signum() != extra.signum() {
+            return;
+        }
+        per_column = (f64::from(points) / f64::from(moved)).clamp(3.0, 40.0);
     }
 }
 
@@ -217,6 +269,7 @@ fn arrange(ctx: &Context, layout: GridLayout, keys: &[String]) -> Result<()> {
             "the grid could not be rebuilt, so no pane is shown. Every session is still running; press m to try again. ({error})"
         )));
     }
+    fit_sidebar(ctx, grid.sidebar);
     let _ = ctx.refresh_surfaces();
     Ok(())
 }
@@ -404,7 +457,6 @@ fn grid(ctx: &Context, layout: GridLayout) -> Result<Outcome> {
                 layout.label()
             )
         }),
-        layout: Some(layout),
         ..Outcome::default()
     })
 }
@@ -494,7 +546,14 @@ pub fn execute(ctx: &Context, layout: GridLayout, effect: &Effect) -> Outcome {
         Effect::Place { key, slot } => place(ctx, layout, key, *slot),
         Effect::Hide(key) => hide(ctx, key),
         Effect::Close(key) => close(ctx, key),
-        Effect::Grid(layout) => grid(ctx, *layout),
+        // The interface already shows the new size. If the panes could not be
+        // rebuilt for it, it goes back to the size they still have.
+        Effect::Grid(wanted) => {
+            return grid(ctx, *wanted).unwrap_or_else(|error| Outcome {
+                layout: Some(layout),
+                ..Outcome::fail(error)
+            });
+        }
         Effect::Retry(key) => retry(ctx, key),
     };
     result.unwrap_or_else(Outcome::fail)

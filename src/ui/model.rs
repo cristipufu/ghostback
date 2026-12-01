@@ -71,6 +71,10 @@ pub struct Coordinator {
     pub workers: Vec<Subagent>,
 }
 
+/// The notice for a watcher that has not reported. The sidebar restarts the
+/// watcher by itself and shows this only when that did not help.
+pub const WATCHER_DOWN: &str = "watcher is not running, so conversations are not saved";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub coordinators: Vec<Coordinator>,
@@ -257,9 +261,7 @@ pub fn collect(store: &Store, surfaces: &[Surface], with_workers: bool) -> Snaps
         .and_then(|health| health.get("watcher.process").cloned())
         .is_some_and(|key| native::alive(&key));
     if !watcher_alive && !enrolled.is_empty() {
-        snapshot
-            .notices
-            .push("watcher is not running; run graveyard setup".into());
+        snapshot.notices.push(WATCHER_DOWN.into());
     }
     if enrolled.is_empty() {
         return snapshot;

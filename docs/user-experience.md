@@ -11,11 +11,9 @@ Run `graveyard` in a Ghostty tab on macOS. That pane becomes the sidebar.
 Outside Ghostty it says so and exits. A source build works the same way:
 `cargo build --release --locked`, then `./target/release/graveyard`.
 
-The first run lists the files setup will create or modify and asks before it
-changes them. If you decline, the sidebar still opens; conversations are not
-captured until you run `graveyard setup`. After an upgrade, the next
-`graveyard` refreshes the setup without asking, because it only rewrites what
-it already owns.
+The first run sets itself up: it adds its hook to the agents you have installed
+and starts the watcher. So does the first run after an upgrade. It asks
+nothing. `graveyard setup --dry-run` shows exactly what it would touch.
 
 `graveyard --demo` shows a sample sidebar. Every key works, and nothing is
 launched, closed, rearranged or written.
@@ -47,7 +45,7 @@ it is installing. Building acpee from source can take several minutes.
 ## Arrange panes
 
 The grid is the set of panes to the right of the sidebar. `m` cycles its size:
-`1×1`, `1×2`, `2×1`, `2×2`, `3×3`.
+`1×1`, `1×2`, `2×1`, `2×2`, `3×3`, `4×4`.
 
 - `↵` shows the selected coordinator. If it is already on screen, its pane is
   focused. If the grid has a free slot, it takes it. If the grid is full, it
@@ -128,8 +126,9 @@ graveyard status     # each coordinator, its phase, and the reason if it failed
 graveyard doctor     # the installation: setup, watcher, acpee, agents
 ```
 
-Both exit 1 when something needs attention, and take `--json`. A line under the
-sidebar's title reports a watcher that is not running.
+Both exit 1 when something needs attention, and take `--json`. The sidebar
+restarts a watcher that stopped. If it stays down, a line under the title says
+so.
 
 If macOS blocks automation of Ghostty, the footer says so and names the setting:
 System Settings, Privacy & Security, Automation.

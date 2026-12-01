@@ -1,0 +1,46 @@
+# Changelog
+
+Each section becomes the notes of that release.
+
+## 0.1.3
+
+**Fixed**
+
+- Panes now open. Building the grid failed with "Can't set terminal id" because pane IDs reached Ghostty in the wrong letter case.
+- The sidebar keeps its width. It came out at 57 columns in most layouts and 27 in others; it is now measured and set to 34.
+- Pressing `m` twice quickly moves two sizes on, instead of asking for the same size again.
+- No more false "watcher is not running" line right after start. The sidebar restarts the watcher by itself and only says so if it stays down.
+
+**New**
+
+- Grids up to `4×4`.
+- Setup runs by itself on the first launch. It asks nothing.
+
+**Under the hood**
+
+- The Ghostty automation was run against Ghostty 1.4 for real this time: every script, and the whole flow from launch to close.
+
+## 0.1.2
+
+**New**
+
+- Every subagent row ends with the agent it runs in.
+- The selected coordinator shows the model and effort of each subagent. Needs acpee 0.2.1 or newer.
+
+## 0.1.1
+
+**New**
+
+- Coordinators run in sessions that outlive their panes. Hide a pane, quit Ghostty, or reboot: the exact conversation comes back.
+- A new sidebar: one list, one mark per agent, and how long each has been waiting.
+- Waiting is reported by the agent's own hooks, so thinking is never shown as waiting.
+
+**Changed**
+
+- The commands are `setup`, `uninstall`, `status`, `retry` and `doctor`. The older delegate and MCP commands are gone.
+- Setup edits only agent hook files and the watcher. It no longer touches shell startup files or Ghostty's configuration.
+
+**Fixed**
+
+- A one-shot run or an agent started inside a coordinator can no longer replace its saved conversation.
+- Agents whose process is named after their version are recognised.
