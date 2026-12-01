@@ -1,98 +1,52 @@
-use crate::macos::SpawnDisposition;
-use crate::runtime::TaskRole;
-use crate::sessions::Agent;
+//! A cell buffer that draws with the terminal's own colours and repaints only
+//! the rows that changed.
 
-use super::snapshot::Activity;
-use super::state::{GridLayout, ViewMode};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Rgb(pub u8, pub u8, pub u8);
-
-pub mod palette {
-    use super::Rgb;
-    pub const BG_CANVAS: Rgb = Rgb(11, 14, 20);
-    pub const BG_HEADER: Rgb = Rgb(17, 22, 33);
-    pub const BG_TOOLBAR: Rgb = Rgb(14, 18, 27);
-    pub const BG_COLUMN: Rgb = Rgb(14, 18, 26);
-    pub const BG_CARD: Rgb = Rgb(20, 26, 38);
-    pub const BG_CARD_HOVER: Rgb = Rgb(26, 34, 50);
-    pub const BG_CARD_SELECTED: Rgb = Rgb(30, 40, 62);
-    pub const BG_INSPECTOR: Rgb = Rgb(15, 20, 30);
-    pub const BG_MODAL: Rgb = Rgb(19, 25, 38);
-    pub const BG_INPUT: Rgb = Rgb(10, 13, 20);
-    pub const BG_PILL: Rgb = Rgb(28, 36, 52);
-    pub const BG_PILL_HOVER: Rgb = Rgb(40, 52, 75);
-
-    pub const BORDER_SUBTLE: Rgb = Rgb(35, 45, 64);
-    pub const BORDER_HOVER: Rgb = Rgb(68, 85, 120);
-    pub const BORDER_SELECTED: Rgb = Rgb(99, 102, 241);
-    pub const BORDER_MODAL: Rgb = Rgb(129, 140, 248);
-
-    pub const FG_PRIMARY: Rgb = Rgb(238, 242, 255);
-    pub const FG_SECONDARY: Rgb = Rgb(158, 172, 199);
-    pub const FG_MUTED: Rgb = Rgb(100, 116, 139);
-    pub const FG_BRIGHT: Rgb = Rgb(255, 255, 255);
-
-    pub const ACCENT_BRAND: Rgb = Rgb(99, 102, 241);
-    pub const BG_BRAND: Rgb = Rgb(49, 46, 129);
-
-    pub const WORKING_FG: Rgb = Rgb(52, 211, 153);
-    pub const WORKING_BG: Rgb = Rgb(6, 52, 38);
-
-    pub const WAITING_FG: Rgb = Rgb(251, 191, 36);
-    pub const WAITING_BG: Rgb = Rgb(56, 36, 8);
-
-    pub const ATTENTION_FG: Rgb = Rgb(251, 113, 133);
-    pub const ATTENTION_BG: Rgb = Rgb(64, 14, 28);
-
-    pub const SHELL_FG: Rgb = Rgb(56, 189, 248);
-    pub const SHELL_BG: Rgb = Rgb(12, 42, 64);
-
-    pub const SAVED_FG: Rgb = Rgb(148, 163, 184);
-    pub const SAVED_BG: Rgb = Rgb(28, 35, 49);
-
-    pub const BRANCH_FG: Rgb = Rgb(167, 139, 250);
-    pub const BRANCH_BG: Rgb = Rgb(34, 24, 62);
+/// A colour from the terminal's theme. There are no fixed RGB values: the
+/// sidebar looks like the rest of the person's terminal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Color {
+    #[default]
+    Default,
+    /// One of the 16 theme colours, 0 to 15.
+    Ansi(u8),
 }
 
-pub fn activity_colors(activity: Activity) -> (Rgb, Rgb) {
-    match activity {
-        Activity::Working => (palette::WORKING_FG, palette::WORKING_BG),
-        Activity::Waiting => (palette::WAITING_FG, palette::WAITING_BG),
-        Activity::Attention => (palette::ATTENTION_FG, palette::ATTENTION_BG),
-        Activity::Shell => (palette::SHELL_FG, palette::SHELL_BG),
-        Activity::Saved => (palette::SAVED_FG, palette::SAVED_BG),
-    }
+impl Color {
+    pub const RED: Self = Self::Ansi(1);
+    pub const GREEN: Self = Self::Ansi(2);
+    pub const YELLOW: Self = Self::Ansi(3);
+    pub const BLUE: Self = Self::Ansi(4);
+    pub const CYAN: Self = Self::Ansi(6);
 }
 
-pub fn agent_colors(agent: Option<Agent>) -> (Rgb, Rgb) {
-    match agent {
-        Some(Agent::Claude) => (Rgb(251, 146, 60), Rgb(54, 25, 10)),
-        Some(Agent::Codex) => (Rgb(52, 211, 153), Rgb(8, 46, 34)),
-        Some(Agent::Agy) => (Rgb(192, 132, 252), Rgb(42, 20, 68)),
-        Some(Agent::Opencode) => (Rgb(34, 211, 238), Rgb(8, 44, 56)),
-        Some(Agent::Grok) => (Rgb(226, 232, 240), Rgb(36, 44, 60)),
-        None => (palette::SHELL_FG, palette::SHELL_BG),
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Style {
-    pub fg: Rgb,
-    pub bg: Rgb,
+    pub fg: Color,
     pub bold: bool,
     pub dim: bool,
-    pub underline: bool,
+    pub reverse: bool,
 }
 
 impl Style {
-    pub const fn new(fg: Rgb, bg: Rgb) -> Self {
+    pub const PLAIN: Self = Self {
+        fg: Color::Default,
+        bold: false,
+        dim: false,
+        reverse: false,
+    };
+    pub const DIM: Self = Self {
+        dim: true,
+        ..Self::PLAIN
+    };
+    pub const BOLD: Self = Self {
+        bold: true,
+        ..Self::PLAIN
+    };
+
+    pub const fn fg(color: Color) -> Self {
         Self {
-            fg,
-            bg,
-            bold: false,
-            dim: false,
-            underline: false,
+            fg: color,
+            ..Self::PLAIN
         }
     }
 
@@ -101,288 +55,316 @@ impl Style {
         self
     }
 
-    pub const fn with_bold(mut self, bold: bool) -> Self {
-        self.bold = bold;
-        self
-    }
-
     pub const fn dim(mut self) -> Self {
         self.dim = true;
         self
     }
 
-    pub const fn underline(mut self) -> Self {
-        self.underline = true;
+    pub const fn reverse(mut self) -> Self {
+        self.reverse = true;
         self
+    }
+
+    fn write_sgr(self, out: &mut String) {
+        out.push_str("\x1b[0");
+        if self.bold {
+            out.push_str(";1");
+        }
+        if self.dim {
+            out.push_str(";2");
+        }
+        if self.reverse {
+            out.push_str(";7");
+        }
+        match self.fg {
+            Color::Default => {}
+            Color::Ansi(index @ 0..=7) => {
+                out.push_str(";3");
+                out.push(char::from(b'0' + index));
+            }
+            Color::Ansi(index) => {
+                out.push_str(";9");
+                out.push(char::from(b'0' + (index & 7)));
+            }
+        }
+        out.push('m');
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell {
-    pub ch: char,
+    /// `None` is the right half of a double-width character in the cell before it.
+    pub ch: Option<char>,
     pub style: Style,
 }
 
 impl Default for Cell {
     fn default() -> Self {
         Self {
-            ch: ' ',
-            style: Style::new(palette::FG_PRIMARY, palette::BG_CANVAS),
+            ch: Some(' '),
+            style: Style::PLAIN,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Rect {
-    pub x: u16,
-    pub y: u16,
-    pub w: u16,
-    pub h: u16,
+/// How many terminal columns a character takes: 0, 1 or 2.
+pub fn char_width(ch: char) -> usize {
+    let cp = ch as u32;
+    if cp < 0x20 || (0x7f..0xa0).contains(&cp) {
+        return 0;
+    }
+    // Combining marks, zero-width joiners, and variation selectors.
+    if matches!(cp,
+        0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x200b..=0x200f
+        | 0x2028..=0x202e | 0x2060..=0x2064 | 0x20d0..=0x20ff | 0xfe00..=0xfe0f
+        | 0xfe20..=0xfe2f | 0xfeff | 0xe0100..=0xe01ef)
+    {
+        return 0;
+    }
+    // East Asian wide and fullwidth forms, and emoji drawn double width.
+    if matches!(cp,
+        0x1100..=0x115f | 0x231a..=0x231b | 0x2329..=0x232a | 0x23e9..=0x23ec
+        | 0x23f0 | 0x23f3 | 0x25fd..=0x25fe | 0x2614..=0x2615 | 0x2648..=0x2653
+        | 0x267f | 0x2693 | 0x26a1 | 0x26aa..=0x26ab | 0x26bd..=0x26be
+        | 0x26c4..=0x26c5 | 0x26ce | 0x26d4 | 0x26ea | 0x26f2..=0x26f3 | 0x26f5
+        | 0x26fa | 0x26fd | 0x2705 | 0x270a..=0x270b | 0x2728 | 0x274c | 0x274e
+        | 0x2753..=0x2755 | 0x2757 | 0x2795..=0x2797 | 0x27b0 | 0x27bf
+        | 0x2b1b..=0x2b1c | 0x2b50 | 0x2b55 | 0x2e80..=0x303e | 0x3041..=0x33ff
+        | 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xa000..=0xa4cf | 0xa960..=0xa97f
+        | 0xac00..=0xd7a3 | 0xf900..=0xfaff | 0xfe30..=0xfe4f | 0xff00..=0xff60
+        | 0xffe0..=0xffe6 | 0x1f004 | 0x1f0cf | 0x1f18e | 0x1f191..=0x1f19a
+        | 0x1f200..=0x1f64f | 0x1f680..=0x1f6ff | 0x1f900..=0x1f9ff
+        | 0x1fa70..=0x1faff | 0x20000..=0x3fffd)
+    {
+        return 2;
+    }
+    1
 }
 
-impl Rect {
-    pub const fn new(x: u16, y: u16, w: u16, h: u16) -> Self {
-        Self { x, y, w, h }
-    }
-
-    pub const fn contains(self, col: u16, row: u16) -> bool {
-        col >= self.x
-            && col < self.x.saturating_add(self.w)
-            && row >= self.y
-            && row < self.y.saturating_add(self.h)
-    }
+pub fn text_width(text: &str) -> usize {
+    text.chars().map(char_width).sum()
 }
 
+/// `text` cut to at most `max` columns, ending in `…` when something was dropped.
+pub fn truncate(text: &str, max: usize) -> String {
+    if text_width(text) <= max {
+        return text.to_owned();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let width = char_width(ch);
+        if used + width > max - 1 {
+            break;
+        }
+        out.push(ch);
+        used += width;
+    }
+    out.push('…');
+    out
+}
+
+/// The last `max` columns of `text`, starting with `…` when something was dropped.
+pub fn truncate_start(text: &str, max: usize) -> String {
+    if text_width(text) <= max {
+        return text.to_owned();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut kept: Vec<char> = Vec::new();
+    let mut used = 0;
+    for ch in text.chars().rev() {
+        let width = char_width(ch);
+        if used + width > max - 1 {
+            break;
+        }
+        kept.push(ch);
+        used += width;
+    }
+    std::iter::once('…').chain(kept.into_iter().rev()).collect()
+}
+
+/// Something on screen that a click selects.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HitTarget {
-    SelectCard(usize),
-    /// Highlight an ACP worker. It selects the parent coordinator and is not a grid cell.
-    SelectWorker(String),
-    FocusCard(usize),
-    HideCard(usize),
-    CloseCard(usize),
-    /// Move a session into grid slot `slot` (0-based). The occupant keeps running.
-    PlaceInSlot {
-        item: usize,
-        slot: usize,
-    },
-    ApplyGrid(GridLayout),
-    CycleGrid,
-    SetView(ViewMode),
-    FilterStatus(Option<Activity>),
-    ToggleAgentsOnly,
-    ToggleShowSaved,
-    ToggleSidebarGroup,
-    JumpNextWaiting,
-    OpenSpawnModal,
-    OpenPairModal,
-    OpenTitleModal,
-    OpenFilterBar,
-    ToggleHelp,
-    TriggerRetrySelected,
-    TriggerScan,
-    TriggerCopyCommand,
-    QuickSplitRight,
-    QuickSplitDown,
-    QuickNewTab,
-    ModalSelectDisposition(SpawnDisposition),
-    ModalSelectRole(TaskRole),
-    ModalSelectChoice(usize),
-    ModalConfirm,
-    ModalCancel,
+pub enum Hit {
+    Coordinator(String),
 }
 
 pub struct Canvas {
     pub width: u16,
     pub height: u16,
-    pub cells: Vec<Cell>,
-    pub hits: Vec<(Rect, HitTarget)>,
+    cells: Vec<Cell>,
+    hits: Vec<(u16, Hit)>,
 }
 
 impl Canvas {
     pub fn new(width: u16, height: u16) -> Self {
-        let count = usize::from(width) * usize::from(height);
         Self {
             width,
             height,
-            cells: vec![Cell::default(); count],
+            cells: vec![Cell::default(); usize::from(width) * usize::from(height)],
             hits: Vec::new(),
         }
     }
 
-    pub fn register_hit(&mut self, rect: Rect, target: HitTarget) {
-        if rect.w > 0 && rect.h > 0 {
-            self.hits.push((rect, target));
+    fn index(&self, x: u16, y: u16) -> Option<usize> {
+        (x < self.width && y < self.height)
+            .then(|| usize::from(y) * usize::from(self.width) + usize::from(x))
+    }
+
+    /// Marks a whole row as selecting `hit` when clicked.
+    pub fn hit_row(&mut self, y: u16, hit: Hit) {
+        if y < self.height {
+            self.hits.push((y, hit));
         }
     }
 
-    pub fn hit_at(&self, col: u16, row: u16) -> Option<&HitTarget> {
+    pub fn hit_at(&self, row: u16) -> Option<&Hit> {
         self.hits
             .iter()
             .rev()
-            .find(|(rect, _)| rect.contains(col, row))
-            .map(|(_, target)| target)
+            .find(|(y, _)| *y == row)
+            .map(|(_, hit)| hit)
     }
 
-    pub fn set(&mut self, x: u16, y: u16, ch: char, style: Style) {
-        if x < self.width && y < self.height {
-            let idx = usize::from(y) * usize::from(self.width) + usize::from(x);
-            if let Some(cell) = self.cells.get_mut(idx) {
-                cell.ch = ch;
-                cell.style = style;
-            }
-        }
-    }
-
-    pub fn fill_rect(&mut self, rect: Rect, bg: Rgb) {
-        let style = Style::new(palette::FG_PRIMARY, bg);
-        let max_y = rect.y.saturating_add(rect.h).min(self.height);
-        let max_x = rect.x.saturating_add(rect.w).min(self.width);
-        for y in rect.y..max_y {
-            for x in rect.x..max_x {
-                self.set(x, y, ' ', style);
-            }
-        }
-    }
-
-    pub fn draw_box(
-        &mut self,
-        rect: Rect,
-        border_fg: Rgb,
-        bg: Rgb,
-        rounded: bool,
-        left_accent: Option<Rgb>,
-    ) {
-        if rect.w < 2 || rect.h < 2 {
-            self.fill_rect(rect, bg);
-            return;
-        }
-        self.fill_rect(rect, bg);
-        let bstyle = Style::new(border_fg, bg);
-        let (tl, tr, bl, br) = if rounded {
-            ('╭', '╮', '╰', '╯')
-        } else {
-            ('┌', '┐', '└', '┘')
-        };
-        let x2 = rect.x.saturating_add(rect.w).saturating_sub(1);
-        let y2 = rect.y.saturating_add(rect.h).saturating_sub(1);
-
-        for x in (rect.x + 1)..x2 {
-            self.set(x, rect.y, '─', bstyle);
-            self.set(x, y2, '─', bstyle);
-        }
-        for y in (rect.y + 1)..y2 {
-            if let Some(accent) = left_accent {
-                self.set(rect.x, y, '▎', Style::new(accent, bg).bold());
-            } else {
-                self.set(rect.x, y, '│', bstyle);
-            }
-            self.set(x2, y, '│', bstyle);
-        }
-        self.set(rect.x, rect.y, tl, bstyle);
-        self.set(x2, rect.y, tr, bstyle);
-        self.set(rect.x, y2, bl, bstyle);
-        self.set(x2, y2, br, bstyle);
-    }
-
-    pub fn put_str(&mut self, x: u16, y: u16, max_w: u16, text: &str, style: Style) -> u16 {
-        if y >= self.height || x >= self.width || max_w == 0 {
+    /// Draws `text` at `(x, y)` in at most `max` columns and returns the columns used.
+    /// Text that does not fit ends in `…`. Control characters are dropped.
+    pub fn put(&mut self, x: u16, y: u16, max: u16, text: &str, style: Style) -> u16 {
+        let room = usize::from(max.min(self.width.saturating_sub(x)));
+        if room == 0 || y >= self.height {
             return 0;
         }
-        let limit = max_w.min(self.width.saturating_sub(x));
-        if limit == 0 {
-            return 0;
-        }
-        let chars: Vec<char> = text.chars().filter(|c| !c.is_control()).collect();
-        if chars.len() <= usize::from(limit) {
-            for (i, ch) in chars.iter().enumerate() {
-                self.set(x + i as u16, y, *ch, style);
+        let text = truncate(text, room);
+        let mut column = x;
+        for ch in text.chars() {
+            let width = char_width(ch);
+            if width == 0 {
+                continue;
             }
-            return chars.len() as u16;
+            let Some(index) = self.index(column, y) else {
+                break;
+            };
+            self.cells[index] = Cell {
+                ch: Some(ch),
+                style,
+            };
+            if width == 2
+                && let Some(next) = self.index(column + 1, y)
+            {
+                self.cells[next] = Cell { ch: None, style };
+            }
+            column += width as u16;
         }
-        if limit == 1 {
-            self.set(x, y, '…', style);
-            return 1;
-        }
-        let take = usize::from(limit - 1);
-        for (i, ch) in chars.iter().take(take).enumerate() {
-            self.set(x + i as u16, y, *ch, style);
-        }
-        if chars.get(take.saturating_sub(1)) != Some(&'…') {
-            self.set(x + limit - 1, y, '…', style);
-        }
-        limit
+        column - x
     }
 
-    pub fn draw_pill(&mut self, x: u16, y: u16, max_w: u16, label: &str, style: Style) -> u16 {
-        if max_w < 3 || x >= self.width || y >= self.height {
-            return 0;
-        }
-        let padded = format!(" {label} ");
-        self.put_str(x, y, max_w, &padded, style)
+    /// Draws `text` so it ends at column `right` (exclusive). Returns its start column.
+    pub fn put_right(&mut self, right: u16, y: u16, max: u16, text: &str, style: Style) -> u16 {
+        let text = truncate(text, usize::from(max));
+        let start = right.saturating_sub(text_width(&text) as u16);
+        self.put(start, y, max, &text, style);
+        start
     }
 
-    /// Render the canvas using Ghostty's synchronized output mode (`?2026h` / `?2026l`).
-    pub fn render_ansi(&self) -> String {
-        let mut out = String::with_capacity(usize::from(self.width) * usize::from(self.height) * 4);
-        out.push_str("\x1b[?2026h\x1b[H");
-        for y in 0..self.height {
-            if y > 0 {
-                out.push_str(&format!("\x1b[{};1H", y + 1));
-            }
-            self.write_row(&mut out, y);
-        }
-        out.push_str("\x1b[0m\x1b[?2026l");
-        out
-    }
-
-    /// Render a static snapshot suitable for standard output (`--once`).
-    pub fn render_snapshot(&self, color: bool) -> String {
-        let mut out = String::new();
-        for y in 0..self.height {
-            if color {
-                self.write_row(&mut out, y);
-                out.push_str("\x1b[0m\n");
-            } else {
-                let start = usize::from(y) * usize::from(self.width);
-                let end = start + usize::from(self.width);
-                let line: String = self.cells[start..end].iter().map(|c| c.ch).collect();
-                out.push_str(line.trim_end());
-                out.push('\n');
-            }
-        }
-        out
+    fn row(&self, y: u16) -> &[Cell] {
+        let start = usize::from(y) * usize::from(self.width);
+        &self.cells[start..start + usize::from(self.width)]
     }
 
     fn write_row(&self, out: &mut String, y: u16) {
-        use std::fmt::Write as _;
-        let mut cur_style: Option<Style> = None;
-        let row_start = usize::from(y) * usize::from(self.width);
-        for x in 0..self.width {
-            let cell = self.cells[row_start + usize::from(x)];
-            if cur_style != Some(cell.style) {
-                let s = cell.style;
-                let _ = write!(
-                    out,
-                    "\x1b[0;{};38;2;{};{};{};48;2;{};{};{}m",
-                    match (s.bold, s.dim, s.underline) {
-                        (true, _, true) => "1;4",
-                        (true, _, false) => "1",
-                        (false, true, true) => "2;4",
-                        (false, true, false) => "2",
-                        (false, false, true) => "4",
-                        (false, false, false) => "22",
-                    },
-                    s.fg.0,
-                    s.fg.1,
-                    s.fg.2,
-                    s.bg.0,
-                    s.bg.1,
-                    s.bg.2
-                );
-                cur_style = Some(s);
+        let mut current: Option<Style> = None;
+        for cell in self.row(y) {
+            let Some(ch) = cell.ch else {
+                continue;
+            };
+            if current != Some(cell.style) {
+                cell.style.write_sgr(out);
+                current = Some(cell.style);
             }
-            out.push(cell.ch);
+            out.push(ch);
         }
+        out.push_str("\x1b[0m");
+    }
+
+    /// The escape sequences that turn `previous` into this frame. Only rows that
+    /// differ are sent; with no previous frame, or after a resize, every row is.
+    pub fn render_diff(&self, previous: Option<&Canvas>) -> String {
+        use std::fmt::Write as _;
+        let previous = previous.filter(|p| p.width == self.width && p.height == self.height);
+        let mut out = String::new();
+        for y in 0..self.height {
+            if previous.is_some_and(|p| p.row(y) == self.row(y)) {
+                continue;
+            }
+            if out.is_empty() {
+                // Synchronized output: the terminal shows the rows as one update.
+                out.push_str("\x1b[?2026h");
+            }
+            // The row is cleared first and then written. A row holding a
+            // double-width character has fewer cells than columns, and clearing
+            // after a row that reaches the last column would erase that column.
+            let _ = write!(out, "\x1b[{};1H\x1b[K", y + 1);
+            self.write_row(&mut out, y);
+        }
+        if !out.is_empty() {
+            out.push_str("\x1b[?2026l");
+        }
+        out
+    }
+
+    /// The frame as text, one line per row, for a pipe or a test.
+    pub fn render_plain(&self) -> String {
+        let mut out = String::new();
+        for y in 0..self.height {
+            let line: String = self.row(y).iter().filter_map(|cell| cell.ch).collect();
+            out.push_str(line.trim_end());
+            out.push('\n');
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn double_width_characters_take_two_columns() {
+        assert_eq!(char_width('a'), 1);
+        assert_eq!(char_width('⚡'), 2);
+        assert_eq!(char_width('💬'), 2);
+        assert_eq!(char_width('語'), 2);
+        assert_eq!(char_width('\u{0301}'), 0);
+        assert_eq!(text_width("a⚡b"), 4);
+    }
+
+    #[test]
+    fn text_is_cut_by_columns_not_characters() {
+        assert_eq!(truncate("日本語のテキスト", 7), "日本語…");
+        assert_eq!(truncate("short", 10), "short");
+        assert_eq!(truncate_start("/Users/me/code/api", 8), "…ode/api");
+        let mut canvas = Canvas::new(6, 1);
+        assert_eq!(canvas.put(0, 0, 6, "⚡⚡⚡⚡", Style::PLAIN), 5);
+        assert_eq!(canvas.render_plain(), "⚡⚡…\n");
+    }
+
+    #[test]
+    fn only_changed_rows_are_repainted() {
+        let mut first = Canvas::new(8, 3);
+        first.put(0, 0, 8, "one", Style::PLAIN);
+        first.put(0, 1, 8, "two", Style::PLAIN);
+        assert!(first.render_diff(None).contains("\x1b[3;1H"));
+        let mut second = Canvas::new(8, 3);
+        second.put(0, 0, 8, "one", Style::PLAIN);
+        second.put(0, 1, 8, "TWO", Style::PLAIN);
+        let diff = second.render_diff(Some(&first));
+        assert!(diff.contains("\x1b[2;1H") && diff.contains("TWO"));
+        assert!(!diff.contains("\x1b[1;1H") && !diff.contains("\x1b[3;1H"));
+        assert!(second.render_diff(Some(&second)).is_empty());
     }
 }

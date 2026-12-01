@@ -1,13 +1,12 @@
 [package]
 name = "graveyard"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
-description = "Coding agents coordinator for Ghostty: session recovery, fleet UI, and cross-harness orchestration."
+description = "A Ghostty sidebar for coordinating coding agents: detachable sessions, live status, and exact resume."
 license = "MIT"
 authors = ["cristipufu"]
 repository = "https://github.com/cristipufu/graveyard"
-homepage = "https://github.com/cristipufu/graveyard"
-keywords = ["ghostty", "claude", "codex", "mcp", "tui"]
+keywords = ["ghostty", "claude", "codex", "agents", "tui"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]

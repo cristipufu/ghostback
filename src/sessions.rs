@@ -1,12 +1,11 @@
 use crate::{Result, invalid};
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Agent {
     Agy,
@@ -17,6 +16,14 @@ pub enum Agent {
 }
 
 impl Agent {
+    pub const ALL: [Self; 5] = [
+        Self::Claude,
+        Self::Codex,
+        Self::Agy,
+        Self::Opencode,
+        Self::Grok,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Agy => "agy",
@@ -45,6 +52,20 @@ impl Agent {
             "opencode" => Ok(Self::Opencode),
             _ => Err(invalid(format!("unsupported agent: {name}"))),
         }
+    }
+}
+
+impl std::str::FromStr for Agent {
+    type Err = crate::Error;
+
+    fn from_str(name: &str) -> Result<Self> {
+        Self::parse(name)
+    }
+}
+
+impl std::fmt::Display for Agent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -106,8 +127,6 @@ pub struct Session {
     pub terminal_key: String,
     pub agent: Agent,
     pub session_id: SessionId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_file: Option<PathBuf>,
     pub cwd: PathBuf,
 }
 
@@ -117,7 +136,6 @@ impl Session {
             terminal_key: canonical_terminal_key(&terminal_key),
             agent,
             session_id: SessionId::new(agent, session_id)?,
-            session_file: None,
             cwd,
         };
         session.validate()?;
@@ -127,11 +145,6 @@ impl Session {
     pub fn validate(&self) -> Result<()> {
         if SessionId::new(self.agent, self.session_id.as_str())? != self.session_id {
             return Err(invalid("conversation ID is not canonical"));
-        }
-        if self.session_file.is_some() {
-            return Err(invalid(
-                "this agent does not store a session file in Graveyard",
-            ));
         }
         if self.terminal_key.trim().is_empty()
             || self.terminal_key.len() > 256
@@ -151,18 +164,12 @@ impl Session {
         Ok(())
     }
 
-    pub fn validate_resume(&self) -> Result<()> {
-        self.validate()
-    }
-
+    /// `<agent> <resume flag> <exact id>`, without saved launch options.
     pub fn argv(&self) -> Vec<String> {
         vec![
             self.agent.name().into(),
             self.agent.resume_flag().into(),
-            self.session_file
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| self.session_id.to_string()),
+            self.session_id.to_string(),
         ]
     }
 
@@ -208,6 +215,61 @@ fn sqlite_busy(error: &crate::Error) -> bool {
 
 const SCHEMA_VERSION: u32 = 1;
 
+/// `sessions.session_file` is an unused column kept so version 1 files stay readable.
+const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS sessions (
+        terminal_key TEXT PRIMARY KEY,
+        agent TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        cwd TEXT NOT NULL,
+        recorded_at TEXT NOT NULL,
+        session_file TEXT
+    );
+    CREATE TABLE IF NOT EXISTS runtime (
+        terminal_key TEXT PRIMARY KEY,
+        shell_key TEXT NOT NULL,
+        owner_key TEXT NOT NULL,
+        executable TEXT NOT NULL,
+        options_json TEXT NOT NULL,
+        phase TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT '',
+        claim_shell TEXT NOT NULL DEFAULT '',
+        seen_at INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS observations (
+        terminal_key TEXT PRIMARY KEY, owner_key TEXT NOT NULL, tick TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS health (
+        key TEXT PRIMARY KEY, value TEXT NOT NULL
+    );
+";
+
+/// Creates the schema once. Later connections only read `user_version`.
+fn initialize(db: &Connection) -> Result<()> {
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    db.execute_batch("BEGIN IMMEDIATE;")?;
+    let created = (|| -> Result<()> {
+        // Another process may have created the schema while this one waited for the lock.
+        let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        match version {
+            0 => {
+                db.execute_batch(SCHEMA)?;
+                db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                Ok(())
+            }
+            SCHEMA_VERSION => Ok(()),
+            other => Err(invalid(format!("unsupported state schema: {other}"))),
+        }
+    })();
+    match created {
+        Ok(()) => Ok(db.execute_batch("COMMIT;")?),
+        Err(error) => {
+            let _ = db.execute_batch("ROLLBACK;");
+            Err(error)
+        }
+    }
+}
+
 impl Store {
     pub fn new(directory: PathBuf) -> Result<Self> {
         let directory = if directory.is_absolute() {
@@ -243,14 +305,7 @@ impl Store {
             return Ok(None);
         }
         if write {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder.create(&self.directory)?;
+            crate::files::private_dir(&self.directory)?;
         }
         let flags = if write {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
@@ -260,123 +315,17 @@ impl Store {
         let db = Connection::open_with_flags(self.path(), flags)?;
         db.busy_timeout(timeout)?;
         let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version != SCHEMA_VERSION && (version != 0 || !write) {
-            return Err(invalid(format!("unsupported state schema: {version}")));
+        match version {
+            SCHEMA_VERSION => {}
+            // A reader can meet a file whose first writer has not committed the schema yet.
+            0 if !write => return Ok(None),
+            0 => initialize(&db)?,
+            other => return Err(invalid(format!("unsupported state schema: {other}"))),
         }
         if write {
-            db.pragma_update(None, "journal_mode", "WAL")?;
             db.pragma_update(None, "synchronous", "FULL")?;
-            db.execute_batch(
-                "BEGIN IMMEDIATE;
-                CREATE TABLE IF NOT EXISTS sessions (
-                    terminal_key TEXT PRIMARY KEY,
-                    agent TEXT NOT NULL,
-                    session_id TEXT NOT NULL,
-                    cwd TEXT NOT NULL,
-                    recorded_at TEXT NOT NULL,
-                    session_file TEXT
-                );
-                CREATE TABLE IF NOT EXISTS runtime (
-                    terminal_key TEXT PRIMARY KEY,
-                    shell_key TEXT NOT NULL,
-                    owner_key TEXT NOT NULL,
-                    executable TEXT NOT NULL,
-                    options_json TEXT NOT NULL,
-                    phase TEXT NOT NULL,
-                    reason TEXT NOT NULL DEFAULT '',
-                    claim_shell TEXT NOT NULL DEFAULT '',
-                    seen_at INTEGER NOT NULL DEFAULT 0
-                );
-                CREATE TABLE IF NOT EXISTS observations (
-                    terminal_key TEXT PRIMARY KEY, owner_key TEXT NOT NULL, tick TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS health (
-                    key TEXT PRIMARY KEY, value TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS tasks (
-                    task_id TEXT PRIMARY KEY,
-                    parent_terminal_key TEXT NOT NULL,
-                    child_terminal_key TEXT NOT NULL,
-                    parent_agent TEXT NOT NULL DEFAULT '',
-                    child_agent TEXT NOT NULL,
-                    role TEXT NOT NULL,
-                    goal TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    round INTEGER NOT NULL DEFAULT 1,
-                    cwd TEXT NOT NULL,
-                    created_at INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS task_messages (
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                    task_id TEXT NOT NULL,
-                    sender TEXT NOT NULL,
-                    sender_agent TEXT NOT NULL,
-                    verdict TEXT NOT NULL DEFAULT '',
-                    body TEXT NOT NULL,
-                    round INTEGER NOT NULL,
-                    created_at INTEGER NOT NULL,
-                    fanout_returned INTEGER NOT NULL DEFAULT 0
-                );
-                ",
-            )?;
-            db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            db.execute_batch("COMMIT;")?;
         }
         Ok(Some(db))
-    }
-
-    pub fn record(&self, session: &Session) -> Result<()> {
-        session.validate()?;
-        let db = self
-            .connect(true)?
-            .ok_or_else(|| invalid("state database unavailable"))?;
-        persist_session(&db, session)
-    }
-
-    pub fn list(&self) -> Result<Vec<Session>> {
-        let Some(db) = self.connect(false)? else {
-            return Ok(Vec::new());
-        };
-        list_sessions(&db)
-    }
-
-    pub fn forget(&self, terminal_key: &str, session_id: &str) -> Result<bool> {
-        if !self.path().try_exists()? {
-            return Ok(false);
-        }
-        let mut db = self
-            .connect(true)?
-            .ok_or_else(|| invalid("state database unavailable"))?;
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        use rusqlite::OptionalExtension;
-        let agent = tx
-            .query_row(
-                "SELECT agent FROM sessions WHERE terminal_key=?1",
-                [canonical_terminal_key(terminal_key)],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        let Some(agent) = agent else {
-            return Ok(false);
-        };
-        let id = SessionId::new(Agent::parse(&agent)?, session_id)?;
-        let removed = tx.execute(
-            "DELETE FROM sessions WHERE terminal_key=?1 AND session_id=?2",
-            params![canonical_terminal_key(terminal_key), id.to_string()],
-        )? > 0;
-        if removed {
-            tx.execute(
-                "DELETE FROM observations WHERE terminal_key=?1",
-                [canonical_terminal_key(terminal_key)],
-            )?;
-            tx.execute(
-                "DELETE FROM runtime WHERE terminal_key=?1",
-                [canonical_terminal_key(terminal_key)],
-            )?;
-        }
-        tx.commit()?;
-        Ok(removed)
     }
 }
 
@@ -386,43 +335,37 @@ pub(crate) fn persist_session(db: &Connection, session: &Session) -> Result<()> 
         .duration_since(UNIX_EPOCH)?
         .as_millis()
         .to_string();
+    // The row is rewritten only when the conversation or directory changed.
     db.execute(
-        "INSERT INTO sessions (terminal_key,agent,session_id,cwd,recorded_at,session_file) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "INSERT INTO sessions (terminal_key,agent,session_id,cwd,recorded_at) VALUES (?1, ?2, ?3, ?4, ?5)
             ON CONFLICT(terminal_key) DO UPDATE SET
                 agent=excluded.agent, session_id=excluded.session_id,
-                cwd=excluded.cwd, recorded_at=excluded.recorded_at,session_file=excluded.session_file",
+                cwd=excluded.cwd, recorded_at=excluded.recorded_at, session_file=NULL
+            WHERE sessions.agent<>excluded.agent OR sessions.session_id<>excluded.session_id
+                OR sessions.cwd<>excluded.cwd OR sessions.session_file IS NOT NULL",
         params![
             canonical_terminal_key(&session.terminal_key),
             session.agent.name(),
             session.session_id.to_string(),
             session.cwd.to_str(),
             timestamp,
-            session.session_file.as_ref().and_then(|p|p.to_str())
         ],
     )?;
     Ok(())
 }
 
-pub(crate) fn list_sessions(db: &Connection) -> Result<Vec<Session>> {
-    let mut statement = db.prepare(
-        "SELECT terminal_key,agent,session_id,cwd,session_file FROM sessions ORDER BY terminal_key",
-    )?;
-    let mut rows = statement.query([])?;
-    let mut sessions = Vec::new();
-    while let Some(row) = rows.next()? {
-        let agent: String = row.get(1)?;
-        let id: String = row.get(2)?;
-        let mut session = Session::new(
-            row.get(0)?,
-            Agent::parse(&agent)?,
-            &id,
-            PathBuf::from(row.get::<_, String>(3)?),
-        )?;
-        session.session_file = row.get::<_, Option<String>>(4)?.map(PathBuf::from);
-        session.validate()?;
-        sessions.push(session);
-    }
-    Ok(sessions)
+pub(crate) fn session_from_row(
+    terminal_key: String,
+    agent: &str,
+    session_id: &str,
+    cwd: String,
+) -> Result<Session> {
+    Session::new(
+        terminal_key,
+        Agent::parse(agent)?,
+        session_id,
+        PathBuf::from(cwd),
+    )
 }
 
 pub fn default_state_dir() -> Result<PathBuf> {
@@ -447,7 +390,7 @@ pub fn default_state_dir() -> Result<PathBuf> {
 
 pub fn hook_session(
     agent: Agent,
-    payload: serde_json::Value,
+    payload: &serde_json::Value,
     terminal_key: &str,
 ) -> Result<Session> {
     let object = payload

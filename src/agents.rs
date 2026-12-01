@@ -138,37 +138,6 @@ pub fn replay_options(agent: Agent, argv: &[String]) -> Result<Vec<String>> {
     Ok(options)
 }
 
-const DELEGATE_DENY: &[&str] = &[
-    "--yolo",
-    "--dangerously-bypass-approvals-and-sandbox",
-    "--dangerously-skip-permissions",
-    "--allow-dangerously-skip-permissions",
-    "--always-approve",
-    "--approve-for-me",
-    "--print",
-    "-p",
-    "--prompt",
-    "--prompt-interactive",
-    "--prompt-file",
-    "--prompt-json",
-    "--resume",
-    "--continue",
-    "--session",
-];
-
-/// Delegation may forward only flags the replay allowlist already understands, and never an approval bypass.
-pub fn validate_delegate_args(agent: Agent, extra: &[String]) -> Result<()> {
-    for arg in extra {
-        let flag = arg.split_once('=').map(|(name, _)| name).unwrap_or(arg);
-        if DELEGATE_DENY.contains(&flag) {
-            return Err(invalid(
-                "delegate arguments cannot bypass approvals or replay a prompt",
-            ));
-        }
-    }
-    validate_options(agent, extra)
-}
-
 pub fn validate_options(agent: Agent, options: &[String]) -> Result<()> {
     if options.len() > 128
         || options

@@ -1,10 +1,15 @@
+//! Terminal input: keys, clicks, the wheel, and pasted text.
+//!
+//! Bytes arrive in arbitrary chunks, so the parser keeps whatever is incomplete
+//! (a split escape sequence, half a UTF-8 character, an unfinished paste) and
+//! continues when more arrives. Events come out in the order they were typed.
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum KeyEvent {
+pub enum Key {
     Char(char),
     Enter,
     Backspace,
     Tab,
-    BackTab,
     Up,
     Down,
     Left,
@@ -14,189 +19,316 @@ pub enum KeyEvent {
     Home,
     End,
     Escape,
-    CtrlC,
+    /// A control chord, by its letter: `Ctrl('c')`.
+    Ctrl(char),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MouseKind {
-    LeftDown,
-    RightDown,
-    Drag,
-    LeftUp,
-    Move,
-    ScrollUp,
-    ScrollDown,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Key(Key),
+    /// A left click, zero-based.
+    Click {
+        col: u16,
+        row: u16,
+    },
+    /// Wheel movement: negative is up.
+    Scroll(i8),
+    /// Text pasted with bracketed paste. It is never interpreted as key presses.
+    Paste(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MouseEvent {
-    pub kind: MouseKind,
-    pub col: u16,
-    pub row: u16,
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+const MAX_PASTE: usize = 65_536;
+const MAX_SEQUENCE: usize = 64;
+
+#[derive(Default)]
+pub struct Parser {
+    pending: Vec<u8>,
+    paste: Option<Vec<u8>>,
 }
 
-fn parse_sgr_mouse(seq: &str, final_byte: u8) -> Option<MouseEvent> {
-    if final_byte != b'M' && final_byte != b'm' {
-        return None;
-    }
-    let mut parts = seq.split(';');
-    let btn = parts.next()?.parse::<u16>().ok()?;
-    let col = parts.next()?.parse::<u16>().ok()?.saturating_sub(1);
-    let row = parts.next()?.parse::<u16>().ok()?.saturating_sub(1);
-
-    if final_byte == b'm' {
-        if (btn & 3) == 0 {
-            return Some(MouseEvent {
-                kind: MouseKind::LeftUp,
-                col,
-                row,
-            });
-        }
-        return None;
-    }
-
-    let kind = if btn & 64 != 0 {
-        if btn & 1 == 0 {
-            MouseKind::ScrollUp
-        } else {
-            MouseKind::ScrollDown
-        }
-    } else if btn & 32 != 0 {
-        if (btn & 3) == 0 {
-            MouseKind::Drag
-        } else {
-            MouseKind::Move
-        }
-    } else if (btn & 3) == 0 {
-        MouseKind::LeftDown
-    } else if (btn & 3) == 2 {
-        MouseKind::RightDown
-    } else {
-        return None;
-    };
-
-    Some(MouseEvent { kind, col, row })
+enum Step {
+    Event(Option<Event>, usize),
+    /// The bytes so far could still become a longer sequence.
+    Incomplete,
 }
 
-fn parse_csi_sequence(
-    params: &[u8],
-    final_byte: u8,
-    keys: &mut Vec<KeyEvent>,
-    mice: &mut Vec<MouseEvent>,
-) {
-    if params.first() == Some(&b'<') {
-        if let Ok(seq) = std::str::from_utf8(&params[1..])
-            && let Some(ev) = parse_sgr_mouse(seq, final_byte)
-        {
-            mice.push(ev);
-        }
-        return;
-    }
-
-    match final_byte {
-        b'A' => keys.push(KeyEvent::Up),
-        b'B' => keys.push(KeyEvent::Down),
-        b'C' => keys.push(KeyEvent::Right),
-        b'D' => keys.push(KeyEvent::Left),
-        b'Z' => keys.push(KeyEvent::BackTab),
-        b'H' => keys.push(KeyEvent::Home),
-        b'F' => keys.push(KeyEvent::End),
-        b'~' => {
-            let code = std::str::from_utf8(params)
-                .ok()
-                .and_then(|s| s.split(';').next())
-                .unwrap_or("");
-            match code {
-                "1" | "7" => keys.push(KeyEvent::Home),
-                "4" | "8" => keys.push(KeyEvent::End),
-                "5" => keys.push(KeyEvent::PageUp),
-                "6" => keys.push(KeyEvent::PageDown),
-                _ => {}
-            }
-        }
-        _ => {}
-    }
-}
-
-pub fn parse_input_events(bytes: &[u8]) -> (Vec<KeyEvent>, Vec<MouseEvent>) {
-    let mut keys = Vec::new();
-    let mut mice = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == 0x1b {
-            if i + 1 >= bytes.len() {
-                keys.push(KeyEvent::Escape);
-                i += 1;
+impl Parser {
+    /// Parses what can be parsed and keeps the rest for the next call.
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<Event> {
+        self.pending.extend_from_slice(bytes);
+        let mut events = Vec::new();
+        let mut at = 0;
+        loop {
+            if let Some(paste) = &mut self.paste {
+                let rest = &self.pending[at..];
+                match find(rest, PASTE_END) {
+                    Some(end) => {
+                        push_capped(paste, &rest[..end]);
+                        at += end + PASTE_END.len();
+                        let text = String::from_utf8_lossy(paste).into_owned();
+                        self.paste = None;
+                        events.push(Event::Paste(text));
+                    }
+                    None => {
+                        // Keep a tail that might be the start of the end marker.
+                        let keep = PASTE_END.len().saturating_sub(1).min(rest.len());
+                        push_capped(paste, &rest[..rest.len() - keep]);
+                        at = self.pending.len() - keep;
+                        break;
+                    }
+                }
                 continue;
             }
-            match bytes[i + 1] {
-                b'[' => {
-                    // CSI sequence: \x1b[ ... <final byte in 0x40..=0x7E>
-                    let mut j = i + 2;
-                    while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
-                        j += 1;
-                    }
-                    if j >= bytes.len() {
-                        // Incomplete CSI sequence at end of read buffer: ignore safely
-                        break;
-                    }
-                    parse_csi_sequence(&bytes[i + 2..j], bytes[j], &mut keys, &mut mice);
-                    i = j + 1;
-                    continue;
+            let rest = &self.pending[at..];
+            if rest.is_empty() {
+                break;
+            }
+            if rest.starts_with(PASTE_START) {
+                self.paste = Some(Vec::new());
+                at += PASTE_START.len();
+                continue;
+            }
+            match step(rest) {
+                Step::Event(event, used) => {
+                    events.extend(event);
+                    at += used;
                 }
-                b'O' => {
-                    // SS3 sequence: \x1bO<final>
-                    if i + 2 >= bytes.len() {
-                        break;
-                    }
-                    match bytes[i + 2] {
-                        b'A' => keys.push(KeyEvent::Up),
-                        b'B' => keys.push(KeyEvent::Down),
-                        b'C' => keys.push(KeyEvent::Right),
-                        b'D' => keys.push(KeyEvent::Left),
-                        b'H' => keys.push(KeyEvent::Home),
-                        b'F' => keys.push(KeyEvent::End),
-                        _ => {}
-                    }
-                    i += 3;
-                    continue;
-                }
-                _ => {
-                    keys.push(KeyEvent::Escape);
-                    i += 1;
-                    continue;
-                }
+                Step::Incomplete => break,
             }
         }
-        match b {
-            0x03 => {
-                keys.push(KeyEvent::CtrlC);
-                i += 1;
+        self.pending.drain(..at);
+        events
+    }
+
+    /// True while bytes are held back waiting for the rest of a sequence.
+    pub fn waiting(&self) -> bool {
+        !self.pending.is_empty() && self.paste.is_none()
+    }
+
+    /// Resolves what is held back when no more input came: a lone escape byte is
+    /// the Escape key, and an unfinished sequence is dropped.
+    pub fn flush(&mut self) -> Vec<Event> {
+        if self.paste.is_some() {
+            return Vec::new();
+        }
+        let held = std::mem::take(&mut self.pending);
+        if held == [0x1b] {
+            vec![Event::Key(Key::Escape)]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn push_capped(buffer: &mut Vec<u8>, bytes: &[u8]) {
+    let room = MAX_PASTE.saturating_sub(buffer.len());
+    buffer.extend_from_slice(&bytes[..bytes.len().min(room)]);
+}
+
+fn step(bytes: &[u8]) -> Step {
+    let key = |key: Key, used: usize| Step::Event(Some(Event::Key(key)), used);
+    match bytes[0] {
+        0x1b => escape(bytes),
+        b'\r' | b'\n' => key(Key::Enter, 1),
+        b'\t' => key(Key::Tab, 1),
+        0x7f | 0x08 => key(Key::Backspace, 1),
+        byte @ 0x01..=0x1a => key(Key::Ctrl(char::from(b'a' + byte - 1)), 1),
+        0x00 | 0x1c..=0x1f => Step::Event(None, 1),
+        lead => {
+            let length = match lead {
+                0x00..=0x7f => 1,
+                0xc0..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf7 => 4,
+                // A stray continuation byte: skip it.
+                _ => return Step::Event(None, 1),
+            };
+            if bytes.len() < length {
+                return Step::Incomplete;
             }
-            b'\r' | b'\n' => {
-                keys.push(KeyEvent::Enter);
-                i += 1;
-            }
-            b'\t' => {
-                keys.push(KeyEvent::Tab);
-                i += 1;
-            }
-            0x7f | 0x08 => {
-                keys.push(KeyEvent::Backspace);
-                i += 1;
-            }
-            _ => {
-                if let Ok(s) = std::str::from_utf8(&bytes[i..])
-                    && let Some(ch) = s.chars().next()
-                {
-                    keys.push(KeyEvent::Char(ch));
-                    i += ch.len_utf8();
-                } else {
-                    i += 1;
-                }
+            match std::str::from_utf8(&bytes[..length]) {
+                Ok(text) => match text.chars().next() {
+                    Some(ch) => key(Key::Char(ch), length),
+                    None => Step::Event(None, length),
+                },
+                Err(_) => Step::Event(None, 1),
             }
         }
     }
-    (keys, mice)
+}
+
+fn escape(bytes: &[u8]) -> Step {
+    let key = |key: Key, used: usize| Step::Event(Some(Event::Key(key)), used);
+    let Some(&second) = bytes.get(1) else {
+        return Step::Incomplete;
+    };
+    match second {
+        b'[' => {
+            // CSI: parameters, then one final byte in 0x40..=0x7e.
+            let Some(end) = bytes[2..]
+                .iter()
+                .position(|byte| (0x40..=0x7e).contains(byte))
+            else {
+                return if bytes.len() > MAX_SEQUENCE {
+                    Step::Event(None, bytes.len())
+                } else {
+                    Step::Incomplete
+                };
+            };
+            let params = &bytes[2..2 + end];
+            let last = bytes[2 + end];
+            Step::Event(csi(params, last), 3 + end)
+        }
+        b'O' => match bytes.get(2) {
+            None => Step::Incomplete,
+            Some(b'A') => key(Key::Up, 3),
+            Some(b'B') => key(Key::Down, 3),
+            Some(b'C') => key(Key::Right, 3),
+            Some(b'D') => key(Key::Left, 3),
+            Some(b'H') => key(Key::Home, 3),
+            Some(b'F') => key(Key::End, 3),
+            Some(_) => Step::Event(None, 3),
+        },
+        // Escape followed by something else: the Escape key, then that byte on its own.
+        _ => key(Key::Escape, 1),
+    }
+}
+
+fn csi(params: &[u8], last: u8) -> Option<Event> {
+    if let Some(mouse) = params.strip_prefix(b"<") {
+        return sgr_mouse(std::str::from_utf8(mouse).ok()?, last);
+    }
+    let key = match last {
+        b'A' => Key::Up,
+        b'B' => Key::Down,
+        b'C' => Key::Right,
+        b'D' => Key::Left,
+        b'H' => Key::Home,
+        b'F' => Key::End,
+        b'~' => match std::str::from_utf8(params).ok()?.split(';').next()? {
+            "1" | "7" => Key::Home,
+            "4" | "8" => Key::End,
+            "5" => Key::PageUp,
+            "6" => Key::PageDown,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(Event::Key(key))
+}
+
+fn sgr_mouse(params: &str, last: u8) -> Option<Event> {
+    let mut parts = params.split(';');
+    let button = parts.next()?.parse::<u16>().ok()?;
+    let col = parts.next()?.parse::<u16>().ok()?.saturating_sub(1);
+    let row = parts.next()?.parse::<u16>().ok()?.saturating_sub(1);
+    if last != b'M' {
+        return None;
+    }
+    if button & 64 != 0 {
+        return Some(Event::Scroll(if button & 1 == 0 { -1 } else { 1 }));
+    }
+    // A plain left press: no motion bit, button 0.
+    (button & 32 == 0 && button & 3 == 0).then_some(Event::Click { col, row })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn keys(events: Vec<Event>) -> Vec<Key> {
+        events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Key(key) => Some(key),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keys_and_mouse_keep_their_order() {
+        let mut parser = Parser::default();
+        let events = parser.feed(b"j\x1b[<0;5;3Mk\x1b[A\x1b[<65;1;1M\r");
+        assert_eq!(
+            events,
+            vec![
+                Event::Key(Key::Char('j')),
+                Event::Click { col: 4, row: 2 },
+                Event::Key(Key::Char('k')),
+                Event::Key(Key::Up),
+                Event::Scroll(1),
+                Event::Key(Key::Enter),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_sequence_split_across_reads_is_not_typed_as_keys() {
+        let mut parser = Parser::default();
+        assert!(parser.feed(b"\x1b[<0;1").is_empty());
+        assert!(parser.waiting());
+        assert_eq!(parser.feed(b"2;5M"), vec![Event::Click { col: 11, row: 4 }]);
+        assert!(!parser.waiting());
+    }
+
+    #[test]
+    fn a_lone_escape_is_resolved_by_flush() {
+        let mut parser = Parser::default();
+        assert!(parser.feed(b"\x1b").is_empty());
+        assert_eq!(parser.flush(), vec![Event::Key(Key::Escape)]);
+        assert!(parser.feed(b"\x1b[1").is_empty());
+        assert!(parser.flush().is_empty());
+        assert_eq!(keys(parser.feed(b"q")), vec![Key::Char('q')]);
+    }
+
+    #[test]
+    fn pasted_text_is_one_event_even_when_split() {
+        let mut parser = Parser::default();
+        assert!(parser.feed(b"\x1b[200~exit\nx q").is_empty());
+        assert!(parser.feed(b" more\x1b[20").is_empty());
+        assert_eq!(
+            parser.feed(b"1~n"),
+            vec![
+                Event::Paste("exit\nx q more".into()),
+                Event::Key(Key::Char('n')),
+            ]
+        );
+    }
+
+    #[test]
+    fn utf8_split_across_reads_is_reassembled() {
+        let mut parser = Parser::default();
+        let bytes = "é語".as_bytes();
+        assert!(parser.feed(&bytes[..1]).is_empty());
+        assert_eq!(
+            keys(parser.feed(&bytes[1..])),
+            vec![Key::Char('é'), Key::Char('語')]
+        );
+    }
+
+    #[test]
+    fn control_chords_and_navigation_keys() {
+        let mut parser = Parser::default();
+        assert_eq!(
+            keys(parser.feed(b"\x03\x15\x7f\t\x1b[5~\x1bOH")),
+            vec![
+                Key::Ctrl('c'),
+                Key::Ctrl('u'),
+                Key::Backspace,
+                Key::Tab,
+                Key::PageUp,
+                Key::Home
+            ]
+        );
+    }
 }

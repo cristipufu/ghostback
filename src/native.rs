@@ -15,17 +15,23 @@ pub struct Process {
 
 impl Process {
     pub fn key(&self) -> String {
-        format!("{}:{}", self.pid, self.started_us)
+        process_key(self.pid, self.started_us)
     }
-    pub fn agent_argv(&self, _agent: crate::sessions::Agent) -> &[String] {
-        &self.argv
-    }
-    pub fn is_shell(&self) -> bool {
-        matches!(
-            self.name.trim_start_matches('-'),
-            "zsh" | "bash" | "fish" | "sh"
-        )
-    }
+}
+
+/// `pid:birth-microseconds`. A pid alone can be reused; this cannot.
+pub fn process_key(pid: u32, started_us: u64) -> String {
+    format!("{pid}:{started_us}")
+}
+
+pub fn is_shell_name(name: &str) -> bool {
+    matches!(name.trim_start_matches('-'), "zsh" | "bash" | "fish" | "sh")
+}
+
+/// The pid half of a process key, when it is a signalable pid.
+pub fn key_pid(key: &str) -> Option<u32> {
+    let pid = key.split_once(':')?.0.parse::<u32>().ok()?;
+    (pid > 1 && pid <= i32::MAX as u32).then_some(pid)
 }
 
 pub fn parse_argv(bytes: &[u8]) -> Result<Vec<String>> {
@@ -68,19 +74,27 @@ fn wipe(bytes: &mut [u8]) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
-#[cfg(target_os = "macos")]
-pub fn process(pid: u32) -> Result<Process> {
-    read_process(pid, true)
+/// Parent, birth time and command name. No executable path, argv or environment.
+#[derive(Clone, Debug)]
+pub struct Brief {
+    pub pid: u32,
+    pub parent: u32,
+    pub started_us: u64,
+    pub name: String,
 }
 
-/// PID, parent, birth time, name, and executable. Does not copy argv or the environment.
-#[cfg(target_os = "macos")]
-pub fn process_identity(pid: u32) -> Result<Process> {
-    read_process(pid, false)
+impl Brief {
+    pub fn key(&self) -> String {
+        process_key(self.pid, self.started_us)
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn read_process(pid: u32, with_argv: bool) -> Result<Process> {
+const ZOMBIE: u32 = 5;
+
+/// One `proc_pidinfo` call. A zombie is reported as gone.
+#[cfg(target_os = "macos")]
+pub fn brief(pid: u32) -> Result<Brief> {
     if pid <= 1 || pid > i32::MAX as u32 {
         return Err(invalid("invalid process ID"));
     }
@@ -101,12 +115,40 @@ fn read_process(pid: u32, with_argv: bool) -> Result<Process> {
     }
     // SAFETY: libproc initialized the full structure, verified above.
     let info = unsafe { info.assume_init() };
+    if info.pbi_status == ZOMBIE {
+        return Err(invalid("process has exited"));
+    }
     let name: Vec<u8> = info
         .pbi_comm
         .iter()
         .take_while(|c| **c != 0)
         .map(|c| *c as u8)
         .collect();
+    Ok(Brief {
+        pid,
+        parent: info.pbi_ppid,
+        started_us: info
+            .pbi_start_tvsec
+            .saturating_mul(1_000_000)
+            .saturating_add(info.pbi_start_tvusec),
+        name: String::from_utf8_lossy(&name).into_owned(),
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub fn process(pid: u32) -> Result<Process> {
+    read_process(pid, true)
+}
+
+/// PID, parent, birth time, name, and executable. Does not copy argv or the environment.
+#[cfg(target_os = "macos")]
+pub fn process_identity(pid: u32) -> Result<Process> {
+    read_process(pid, false)
+}
+
+#[cfg(target_os = "macos")]
+fn read_process(pid: u32, with_argv: bool) -> Result<Process> {
+    let brief = brief(pid)?;
     let mut path = vec![0u8; 4096];
     // SAFETY: buffer is writable for its advertised length; libproc reads only this PID.
     let length =
@@ -116,19 +158,25 @@ fn read_process(pid: u32, with_argv: bool) -> Result<Process> {
     }
     let end = path.iter().position(|b| *b == 0).unwrap_or(length as usize);
     let executable = PathBuf::from(std::str::from_utf8(&path[..end])?);
-    if !with_argv {
-        return Ok(Process {
-            pid,
-            parent: info.pbi_ppid,
-            started_us: info
-                .pbi_start_tvsec
-                .saturating_mul(1_000_000)
-                .saturating_add(info.pbi_start_tvusec),
-            name: String::from_utf8(name)?,
-            executable,
-            argv: Vec::new(),
-        });
-    }
+    let argv = if with_argv {
+        read_argv(pid)?
+    } else {
+        Vec::new()
+    };
+    Ok(Process {
+        pid,
+        parent: brief.parent,
+        started_us: brief.started_us,
+        name: brief.name,
+        executable,
+        argv,
+    })
+}
+
+/// Reads argv through `KERN_PROCARGS2`. A failed read is an error: an empty
+/// argv would otherwise replace the saved launch options with nothing.
+#[cfg(target_os = "macos")]
+fn read_argv(pid: u32) -> Result<Vec<String>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
     let mut length = 0usize;
     // SAFETY: size-only sysctl query; mib is valid and no values are changed.
@@ -142,48 +190,33 @@ fn read_process(pid: u32, with_argv: bool) -> Result<Process> {
             0,
         )
     };
-    let mut buffer = vec![
-        0u8;
-        if size_result == 0 && length <= 2 * 1024 * 1024 {
-            length
-        } else {
-            0
-        }
-    ];
+    if size_result != 0 || length == 0 || length > 2 * 1024 * 1024 {
+        return Err(invalid("process arguments are unavailable"));
+    }
+    let mut buffer = vec![0u8; length];
     // SAFETY: mib and byte buffer have valid lengths; no new value is supplied to sysctl.
-    let result = if buffer.is_empty() {
-        -1
-    } else {
-        unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                3,
-                buffer.as_mut_ptr().cast(),
-                &mut length,
-                std::ptr::null_mut(),
-                0,
-            )
-        }
+    let result = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buffer.as_mut_ptr().cast(),
+            &mut length,
+            std::ptr::null_mut(),
+            0,
+        )
     };
-    let argv = if result == 0 {
-        let parsed = parse_argv(&buffer[..length]);
-        wipe(&mut buffer);
-        parsed?
+    let parsed = if result == 0 {
+        parse_argv(&buffer[..length.min(buffer.len())])
     } else {
-        wipe(&mut buffer);
-        Vec::new()
+        Err(invalid("process arguments are unavailable"))
     };
-    Ok(Process {
-        pid,
-        parent: info.pbi_ppid,
-        started_us: info
-            .pbi_start_tvsec
-            .saturating_mul(1_000_000)
-            .saturating_add(info.pbi_start_tvusec),
-        name: String::from_utf8(name)?,
-        executable,
-        argv,
-    })
+    wipe(&mut buffer);
+    parsed
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn brief(_pid: u32) -> Result<Brief> {
+    Err(invalid("native process inspection requires macOS"))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -196,42 +229,99 @@ pub fn process_identity(pid: u32) -> Result<Process> {
     process(pid)
 }
 
-/// One `ps` of pid, parent, and controlling tty.
+/// One listing of every process: parent links and command names.
+#[derive(Default)]
 pub struct ProcessTable {
     pub children: std::collections::HashMap<u32, Vec<u32>>,
     pub parent: std::collections::HashMap<u32, u32>,
-    pub tty: std::collections::HashMap<u32, String>,
+    pub name: std::collections::HashMap<u32, String>,
 }
 
+impl ProcessTable {
+    fn insert(&mut self, pid: u32, parent: u32, name: String) {
+        self.children.entry(parent).or_default().push(pid);
+        self.parent.insert(pid, parent);
+        self.name.insert(pid, name);
+    }
+
+    /// Pids whose command name is exactly `name`.
+    pub fn named(&self, name: &str) -> Vec<u32> {
+        let mut pids: Vec<u32> = self
+            .name
+            .iter()
+            .filter(|(_, command)| command.as_str() == name)
+            .map(|(pid, _)| *pid)
+            .collect();
+        pids.sort_unstable();
+        pids
+    }
+
+    /// True when `ancestor` is `pid` or one of its ancestors.
+    pub fn descends_from(&self, pid: u32, ancestor: u32) -> bool {
+        let mut current = pid;
+        for _ in 0..64 {
+            if current == ancestor {
+                return true;
+            }
+            match self.parent.get(&current) {
+                Some(next) if *next > 1 && *next != current => current = *next,
+                _ => return false,
+            }
+        }
+        false
+    }
+}
+
+/// Enumerates processes in-process through libproc. No subprocess is spawned.
+#[cfg(target_os = "macos")]
+pub fn process_table() -> Result<ProcessTable> {
+    // SAFETY: a null buffer asks libproc only for the number of pids.
+    let estimate = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if estimate <= 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let capacity = (estimate as usize).saturating_add(64);
+    let mut pids = vec![0i32; capacity];
+    let bytes = (capacity * std::mem::size_of::<i32>()) as i32;
+    // SAFETY: the buffer is writable for exactly `bytes` bytes.
+    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    if count <= 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut table = ProcessTable::default();
+    for pid in pids.into_iter().take(count as usize) {
+        if pid <= 1 {
+            continue;
+        }
+        // A process can exit between the listing and this read.
+        if let Ok(info) = brief(pid as u32) {
+            table.insert(info.pid, info.parent, info.name);
+        }
+    }
+    Ok(table)
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn process_table() -> Result<ProcessTable> {
     let text = crate::process::output(
         "/bin/ps",
-        &["-axo", "pid=,ppid=,tty="],
+        &["-axo", "pid=,ppid=,comm="],
         std::time::Duration::from_secs(2),
     )?;
-    let mut children = std::collections::HashMap::new();
-    let mut parent = std::collections::HashMap::new();
-    let mut tty = std::collections::HashMap::new();
+    let mut table = ProcessTable::default();
     for line in text.lines() {
         let mut parts = line.split_whitespace();
         let Some(pid) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
             continue;
         };
-        let Some(ppid) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
+        let Some(parent) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
             continue;
         };
-        let device = parts.next().unwrap_or("");
-        children.entry(ppid).or_insert_with(Vec::new).push(pid);
-        parent.insert(pid, ppid);
-        if !device.is_empty() && !matches!(device, "?" | "??") {
-            tty.insert(pid, device.to_owned());
-        }
+        let name = parts.next().unwrap_or("");
+        let name = name.rsplit('/').next().unwrap_or(name).to_owned();
+        table.insert(pid, parent, name);
     }
-    Ok(ProcessTable {
-        children,
-        parent,
-        tty,
-    })
+    Ok(table)
 }
 
 /// One process-table read. The value is parent pid to child pids.
@@ -239,30 +329,36 @@ pub fn process_tree() -> Result<std::collections::HashMap<u32, Vec<u32>>> {
     Ok(process_table()?.children)
 }
 
+/// The shell an agent was started from: its nearest ancestor that is a known
+/// shell, or its parent when it was started from some other program.
 pub fn shell_ancestor(owner: &Process) -> Result<Process> {
     let mut parent = owner.parent;
     for _ in 0..32 {
-        let current = process_identity(parent)?;
-        if current.is_shell() {
-            return Ok(current);
+        if parent <= 1 {
+            break;
+        }
+        let current = brief(parent)?;
+        if is_shell_name(&current.name) {
+            return process_identity(parent);
         }
         parent = current.parent;
     }
-    Err(invalid("no owning interactive shell found"))
+    process_identity(owner.parent)
 }
 
+/// True while the process this key names is running. A zombie or a reused pid is not.
 pub fn alive(key: &str) -> bool {
-    key.split_once(':')
-        .and_then(|(pid, _)| pid.parse().ok())
-        .and_then(|pid| process_identity(pid).ok())
-        .is_some_and(|p| p.key() == key)
+    key_pid(key)
+        .and_then(|pid| brief(pid).ok())
+        .is_some_and(|process| process.key() == key)
 }
 
+/// True when `target_key` is `start_pid` or one of its ancestors.
 pub fn has_ancestor_key(start_pid: u32, target_key: &str) -> bool {
     if target_key.is_empty() {
         return false;
     }
-    let Ok(mut cur) = process_identity(start_pid) else {
+    let Ok(mut cur) = brief(start_pid) else {
         return false;
     };
     for _ in 0..32 {
@@ -272,7 +368,7 @@ pub fn has_ancestor_key(start_pid: u32, target_key: &str) -> bool {
         if cur.parent <= 1 {
             break;
         }
-        let Ok(next) = process_identity(cur.parent) else {
+        let Ok(next) = brief(cur.parent) else {
             break;
         };
         cur = next;
@@ -280,7 +376,58 @@ pub fn has_ancestor_key(start_pid: u32, target_key: &str) -> bool {
     false
 }
 
-/// Full key match. A shared pid prefix is not the same process.
-pub fn same_process(saved: &str, live: &str) -> bool {
-    !saved.is_empty() && saved == live
+/// Sends `signal` to the process `key` names, only while that exact process is alive.
+#[cfg(unix)]
+pub fn signal(key: &str, signal: libc::c_int) -> bool {
+    let Some(pid) = key_pid(key) else {
+        return false;
+    };
+    if !alive(key) {
+        return false;
+    }
+    // SAFETY: the pid is in range and was just matched to its birth time, so the
+    // signal cannot reach an unrelated process that reused the number.
+    unsafe { libc::kill(pid as i32, signal) == 0 }
+}
+
+/// Sends `signal` to the process group led by `key`, with the same identity check.
+#[cfg(unix)]
+pub fn signal_group(key: &str, signal: libc::c_int) -> bool {
+    let Some(pid) = key_pid(key) else {
+        return false;
+    };
+    if !alive(key) {
+        return false;
+    }
+    // SAFETY: as in `signal`; a negative pid addresses the group this verified
+    // process leads, never group 0 or -1 because `key_pid` rejects pids below 2.
+    unsafe { libc::kill(-(pid as i32), signal) == 0 }
+}
+
+/// The controlling terminal of this process, read from its own descriptors.
+#[cfg(unix)]
+pub fn own_tty() -> Option<String> {
+    for descriptor in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        let mut buf = [0 as libc::c_char; 1024];
+        // SAFETY: buf is a writable 1024-byte buffer and the descriptor belongs to this process.
+        let rc = unsafe { libc::ttyname_r(descriptor, buf.as_mut_ptr(), buf.len()) };
+        if rc != 0 {
+            continue;
+        }
+        // SAFETY: ttyname_r wrote a trailing NUL into buf on success.
+        let text = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        if let Some(text) = text {
+            return Some(text.to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+pub fn own_tty() -> Option<String> {
+    None
 }

@@ -1,0 +1,497 @@
+//! Sidebar effects, run against a recording stand-in for the terminal and real
+//! session hosts in a temporary state directory. Nothing here talks to a real
+//! terminal. Process inspection has a macOS implementation only.
+#![cfg(target_os = "macos")]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use common::{Sandbox, test_shell, wait_for};
+use graveyard::lifecycle::Phase;
+use graveyard::runtime;
+use graveyard::sessions::Agent;
+use graveyard::terminal::{Grid, Surface, Terminals};
+use graveyard::ui::effects::{self, Context};
+use graveyard::ui::model::Status;
+use graveyard::ui::state::{Effect, GridLayout, LaunchRequest};
+use graveyard::{Result, enroll, invalid};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use uuid::Uuid;
+/// Records what the sidebar asks of the terminal and answers with made-up panes.
+#[derive(Default)]
+struct RecordingTerminal {
+    surfaces: Mutex<Vec<Surface>>,
+    calls: Mutex<Vec<String>>,
+    grids: Mutex<Vec<Grid>>,
+    fail: Mutex<Option<String>>,
+}
+
+impl RecordingTerminal {
+    fn with_panes(panes: &[(u128, &str)]) -> Arc<Self> {
+        let terminal = Self::default();
+        *terminal.surfaces.lock().unwrap() = panes
+            .iter()
+            .map(|(id, tty)| Surface {
+                id: Uuid::from_u128(*id),
+                window_id: "w".into(),
+                tab_id: "t".into(),
+                tab_index: 1,
+                cwd: PathBuf::from("/"),
+                tty: (*tty).into(),
+                pid: 1,
+                window_title: String::new(),
+                tab_title: String::new(),
+                tab_selected: true,
+                title: String::new(),
+                focused: false,
+            })
+            .collect();
+        Arc::new(terminal)
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn check(&self) -> Result<()> {
+        match self.fail.lock().unwrap().as_ref() {
+            Some(message) => Err(invalid(message.clone())),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Terminals for RecordingTerminal {
+    fn inventory(&self) -> Result<Vec<Surface>> {
+        self.check()?;
+        Ok(self.surfaces.lock().unwrap().clone())
+    }
+
+    fn focus(&self, id: Uuid) -> Result<()> {
+        self.check()?;
+        self.calls.lock().unwrap().push(format!("focus {id}"));
+        Ok(())
+    }
+
+    fn close(&self, id: Uuid) -> Result<()> {
+        self.check()?;
+        self.calls.lock().unwrap().push(format!("close {id}"));
+        Ok(())
+    }
+
+    fn set_title(&self, id: Uuid, title: &str) -> Result<()> {
+        self.check()?;
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("title {id} {title}"));
+        Ok(())
+    }
+
+    fn apply_grid(&self, grid: &Grid) -> Result<Vec<Uuid>> {
+        self.check()?;
+        self.grids.lock().unwrap().push(grid.clone());
+        Ok((0..grid.cells.len())
+            .map(|index| Uuid::from_u128(9_000 + index as u128))
+            .collect())
+    }
+}
+
+const SIDEBAR: u128 = 500;
+const SIDEBAR_TTY: &str = "/dev/ttys500";
+
+fn context(sandbox: &Sandbox, terminal: &Arc<RecordingTerminal>) -> Context {
+    let mut context = Context::new(
+        graveyard::sessions::Store::new(sandbox.state().to_path_buf()).unwrap(),
+        sandbox.exe().to_path_buf(),
+        terminal.clone(),
+        Some(SIDEBAR_TTY.into()),
+    );
+    context.shell = test_shell();
+    context.find_acpee = || Some(PathBuf::from("/nonexistent/acpee"));
+    context.install_acpee = || Err(invalid("the test never installs acpee"));
+    context
+}
+
+fn sleeper(sandbox: &Sandbox, index: u8) -> String {
+    let key = Uuid::from_u128(0xc0de_0000 + u128::from(index)).to_string();
+    enroll::enroll(sandbox.state(), &key).unwrap();
+    runtime::spawn_host(
+        sandbox.exe(),
+        sandbox.state(),
+        &key,
+        &sandbox.workspace,
+        &format!("job-{index}"),
+        Some("sleep 60"),
+    )
+    .unwrap();
+    key
+}
+
+/// Writes the record a viewport client would write for a pane on `tty`.
+fn viewport(sandbox: &Sandbox, slot: &str, key: &str, tty: &str) {
+    let dir = sandbox.state().join("viewports");
+    std::fs::create_dir_all(&dir).unwrap();
+    let me = graveyard::native::brief(std::process::id()).unwrap();
+    std::fs::write(
+        dir.join(format!("{slot}.json")),
+        serde_json::json!({
+            "slot_id": slot,
+            "pty_id": key,
+            "attach_pid": me.pid,
+            "attach_key": me.key(),
+            "viewport_tty": tty,
+            "updated_at": graveyard::activity::now(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn shown(sandbox: &Sandbox) -> Vec<(String, String)> {
+    runtime::list_live_viewports(sandbox.state())
+        .into_iter()
+        .map(|viewport| (viewport.slot_id, viewport.pty_id))
+        .collect()
+}
+
+#[test]
+fn launching_starts_a_session_and_builds_the_grid_beside_the_sidebar() {
+    let sandbox = Sandbox::new();
+    let terminal = RecordingTerminal::with_panes(&[(SIDEBAR, SIDEBAR_TTY), (7, "/dev/ttys007")]);
+    let ctx = context(&sandbox, &terminal);
+    let outcome = effects::execute(
+        &ctx,
+        GridLayout::Single,
+        &Effect::Launch(LaunchRequest {
+            agent: Agent::Claude,
+            cwd: sandbox.workspace.clone(),
+        }),
+    );
+    assert_eq!(outcome.message, None, "{outcome:?}");
+    let key = outcome.select.expect("the new coordinator is selected");
+    assert!(enroll::is_enrolled(sandbox.state(), &key));
+    assert!(runtime::live_pty(sandbox.state(), &key).is_some());
+    let grids = terminal.grids.lock().unwrap().clone();
+    assert_eq!(grids.len(), 1);
+    assert_eq!(grids[0].sidebar, Uuid::from_u128(SIDEBAR));
+    assert_eq!((grids[0].rows, grids[0].cols), (1, 1));
+    assert_eq!(grids[0].cells.len(), 1);
+    assert!(
+        grids[0].cells[0]
+            .command
+            .contains(&format!("attach --pty '{key}'"))
+    );
+    // The person's own pane in that tab is not Graveyard's to close.
+    assert!(grids[0].stale.is_empty());
+    assert!(terminal.calls().is_empty());
+    // The stand-in agent reports in, and the session shows up in the sidebar's data.
+    wait_for("the agent to be captured", Duration::from_secs(15), || {
+        sandbox
+            .store
+            .binding(&key)
+            .unwrap()
+            .is_some_and(|b| b.phase == Phase::Active)
+    });
+    let snapshot = graveyard::ui::model::collect(&sandbox.store, &[], false);
+    assert_eq!(snapshot.find(&key).unwrap().agent, Agent::Claude);
+    assert!(snapshot.find(&key).unwrap().viewport.is_some());
+}
+
+#[test]
+fn a_launch_without_acpee_asks_before_installing_anything() {
+    let sandbox = Sandbox::new();
+    let terminal = RecordingTerminal::with_panes(&[(SIDEBAR, SIDEBAR_TTY)]);
+    let mut ctx = context(&sandbox, &terminal);
+    ctx.find_acpee = || None;
+    let request = LaunchRequest {
+        agent: Agent::Codex,
+        cwd: sandbox.workspace.clone(),
+    };
+    let outcome = effects::execute(&ctx, GridLayout::Single, &Effect::Launch(request.clone()));
+    assert_eq!(outcome.needs_acpee, Some(request.clone()));
+    assert!(enroll::list(sandbox.state()).is_empty());
+    assert!(runtime::list_live_ptys(sandbox.state()).is_empty());
+    // A failed install is reported and still starts nothing.
+    let outcome = effects::execute(
+        &ctx,
+        GridLayout::Single,
+        &Effect::InstallThenLaunch(request),
+    );
+    assert!(outcome.error);
+    assert!(outcome.message.unwrap().contains("never installs"));
+    assert!(runtime::list_live_ptys(sandbox.state()).is_empty());
+}
+
+#[test]
+fn nothing_is_arranged_until_the_sidebar_knows_its_own_pane() {
+    let sandbox = Sandbox::new();
+    // The inventory does not list the sidebar's terminal.
+    let terminal = RecordingTerminal::with_panes(&[(7, "/dev/ttys007")]);
+    let ctx = context(&sandbox, &terminal);
+    let outcome = effects::execute(
+        &ctx,
+        GridLayout::Single,
+        &Effect::Launch(LaunchRequest {
+            agent: Agent::Claude,
+            cwd: sandbox.workspace.clone(),
+        }),
+    );
+    // The session runs; no pane was guessed at, split, or closed.
+    assert!(outcome.error);
+    assert!(outcome.message.unwrap().contains("could not be shown"));
+    let key = outcome.select.unwrap();
+    assert!(runtime::live_pty(sandbox.state(), &key).is_some());
+    assert!(terminal.grids.lock().unwrap().is_empty());
+    assert!(terminal.calls().is_empty());
+}
+
+#[test]
+fn rebuilding_the_grid_replaces_only_graveyards_own_panes() {
+    let sandbox = Sandbox::new();
+    let (a, b, c) = (
+        sleeper(&sandbox, 1),
+        sleeper(&sandbox, 2),
+        sleeper(&sandbox, 3),
+    );
+    let terminal = RecordingTerminal::with_panes(&[
+        (SIDEBAR, SIDEBAR_TTY),
+        (7, "/dev/ttys007"),
+        (11, "/dev/ttys011"),
+    ]);
+    viewport(&sandbox, "g0000000001-00", &a, "/dev/ttys011");
+    let ctx = context(&sandbox, &terminal);
+    let outcome = effects::execute(&ctx, GridLayout::Single, &Effect::Grid(GridLayout::TwoCols));
+    assert_eq!(outcome.layout, Some(GridLayout::TwoCols));
+    assert!(!outcome.error, "{outcome:?}");
+    assert!(outcome.message.unwrap().contains("1 hidden"));
+    let grid = terminal.grids.lock().unwrap()[0].clone();
+    assert_eq!((grid.rows, grid.cols), (1, 2));
+    // Only the pane that showed a coordinator is replaced. Pane 7 is the person's.
+    assert_eq!(grid.stale, [Uuid::from_u128(11)]);
+    // What was on screen keeps the first slot; launch order fills the rest.
+    assert!(grid.cells[0].command.contains(&a));
+    assert!(grid.cells[1].command.contains(&b));
+    let now: Vec<String> = shown(&sandbox).into_iter().map(|(_, key)| key).collect();
+    assert_eq!(now, [a, b]);
+    assert!(runtime::live_pty(sandbox.state(), &c).is_some());
+}
+
+#[test]
+fn showing_focuses_a_visible_coordinator_and_displaces_the_last_slot_when_full() {
+    let sandbox = Sandbox::new();
+    let (a, b) = (sleeper(&sandbox, 1), sleeper(&sandbox, 2));
+    let terminal = RecordingTerminal::with_panes(&[(SIDEBAR, SIDEBAR_TTY), (11, "/dev/ttys011")]);
+    viewport(&sandbox, "g0000000001-00", &a, "/dev/ttys011");
+    let ctx = context(&sandbox, &terminal);
+    let outcome = effects::execute(&ctx, GridLayout::Single, &Effect::Show(a.clone()));
+    assert_eq!(outcome, effects::Outcome::default());
+    assert_eq!(terminal.calls(), [format!("focus {}", Uuid::from_u128(11))]);
+    // The 1×1 grid is full: b takes the slot and a keeps running, hidden.
+    let outcome = effects::execute(&ctx, GridLayout::Single, &Effect::Show(b.clone()));
+    assert!(
+        outcome
+            .message
+            .unwrap()
+            .contains("job-1 is hidden and still running")
+    );
+    assert_eq!(shown(&sandbox), [("g0000000001-00".to_owned(), b.clone())]);
+    assert!(runtime::live_pty(sandbox.state(), &a).is_some());
+    assert!(terminal.grids.lock().unwrap().is_empty());
+    // Something that is not running cannot be shown, and says how to bring it back.
+    let outcome = effects::execute(
+        &ctx,
+        GridLayout::Single,
+        &Effect::Show(Uuid::from_u128(1).to_string()),
+    );
+    assert!(outcome.error && outcome.message.unwrap().contains("r resumes"));
+}
+
+#[test]
+fn placing_swaps_two_visible_coordinators_and_hiding_closes_one_pane() {
+    let sandbox = Sandbox::new();
+    let (a, b) = (sleeper(&sandbox, 1), sleeper(&sandbox, 2));
+    let terminal = RecordingTerminal::with_panes(&[
+        (SIDEBAR, SIDEBAR_TTY),
+        (11, "/dev/ttys011"),
+        (12, "/dev/ttys012"),
+    ]);
+    viewport(&sandbox, "g0000000001-00", &a, "/dev/ttys011");
+    viewport(&sandbox, "g0000000001-01", &b, "/dev/ttys012");
+    let ctx = context(&sandbox, &terminal);
+    ctx.refresh_surfaces().unwrap();
+    let outcome = effects::execute(
+        &ctx,
+        GridLayout::TwoCols,
+        &Effect::Place {
+            key: b.clone(),
+            slot: 0,
+        },
+    );
+    assert!(!outcome.error, "{outcome:?}");
+    assert_eq!(
+        shown(&sandbox),
+        [
+            ("g0000000001-00".to_owned(), b.clone()),
+            ("g0000000001-01".to_owned(), a.clone())
+        ]
+    );
+    let already = effects::execute(
+        &ctx,
+        GridLayout::TwoCols,
+        &Effect::Place {
+            key: b.clone(),
+            slot: 0,
+        },
+    );
+    assert!(already.message.unwrap().contains("already in slot 1"));
+    // Hiding closes that coordinator's pane and nothing else.
+    let outcome = effects::execute(&ctx, GridLayout::TwoCols, &Effect::Hide(b.clone()));
+    assert!(
+        outcome
+            .message
+            .unwrap()
+            .contains("hidden and still running")
+    );
+    assert!(
+        terminal
+            .calls()
+            .contains(&format!("close {}", Uuid::from_u128(11)))
+    );
+    assert!(
+        !terminal.calls().iter().any(
+            |call| call.contains(&Uuid::from_u128(12).to_string()) && call.starts_with("close")
+        )
+    );
+    assert!(runtime::live_pty(sandbox.state(), &b).is_some());
+    assert!(
+        effects::execute(&ctx, GridLayout::TwoCols, &Effect::Hide(b))
+            .message
+            .unwrap()
+            .contains("already hidden")
+    );
+}
+
+#[test]
+fn closing_retires_stops_and_forgets_the_session() {
+    let sandbox = Sandbox::new();
+    let terminal = RecordingTerminal::with_panes(&[(SIDEBAR, SIDEBAR_TTY)]);
+    let ctx = context(&sandbox, &terminal);
+    let launched = effects::execute(
+        &ctx,
+        GridLayout::Single,
+        &Effect::Launch(LaunchRequest {
+            agent: Agent::Claude,
+            cwd: sandbox.workspace.clone(),
+        }),
+    );
+    let key = launched.select.unwrap();
+    wait_for("the agent to be captured", Duration::from_secs(15), || {
+        sandbox
+            .store
+            .binding(&key)
+            .unwrap()
+            .is_some_and(|b| b.phase == Phase::Active)
+    });
+    let host = runtime::live_pty(sandbox.state(), &key).unwrap();
+    let directory = runtime::coordinator_dir(sandbox.state(), &key).unwrap();
+    assert!(directory.join("launch.json").is_file());
+
+    let outcome = effects::execute(&ctx, GridLayout::Single, &Effect::Close(key.clone()));
+    assert_eq!(outcome.message.as_deref(), Some("closed workspace"));
+    assert!(!outcome.error);
+    assert_eq!(
+        sandbox.store.binding(&key).unwrap().unwrap().phase,
+        Phase::Retired
+    );
+    assert!(!graveyard::native::alive(&host.host_key));
+    assert!(!graveyard::native::alive(&host.child_key));
+    assert!(!enroll::is_enrolled(sandbox.state(), &key));
+    assert!(!directory.exists());
+    assert!(graveyard::activity::load(sandbox.state(), &key).is_none());
+    // It is gone from the sidebar and will never be resumed.
+    assert!(
+        graveyard::ui::model::collect(&sandbox.store, &[], false)
+            .coordinators
+            .is_empty()
+    );
+    assert!(runtime::resumable(&sandbox.store).unwrap().is_empty());
+}
+
+#[test]
+fn a_terminal_failure_is_reported_and_leaves_sessions_alone() {
+    let sandbox = Sandbox::new();
+    let key = sleeper(&sandbox, 1);
+    let terminal = RecordingTerminal::with_panes(&[(SIDEBAR, SIDEBAR_TTY)]);
+    let ctx = context(&sandbox, &terminal);
+    ctx.refresh_surfaces().unwrap();
+    *terminal.fail.lock().unwrap() = Some("macOS blocked automation of Ghostty".into());
+    let outcome = effects::execute(&ctx, GridLayout::Single, &Effect::Grid(GridLayout::Grid2x2));
+    assert!(outcome.error);
+    assert!(outcome.message.unwrap().contains("blocked automation"));
+    assert_eq!(outcome.layout, None);
+    assert!(runtime::live_pty(sandbox.state(), &key).is_some());
+}
+
+#[test]
+fn opening_the_sidebar_resumes_what_did_not_survive() {
+    let sandbox = Sandbox::new();
+    let terminal = RecordingTerminal::with_panes(&[(SIDEBAR, SIDEBAR_TTY)]);
+    let ctx = context(&sandbox, &terminal);
+    let launched = effects::execute(
+        &ctx,
+        GridLayout::Single,
+        &Effect::Launch(LaunchRequest {
+            agent: Agent::Claude,
+            cwd: sandbox.workspace.clone(),
+        }),
+    );
+    let key = launched.select.unwrap();
+    wait_for("the agent to be captured", Duration::from_secs(15), || {
+        sandbox
+            .store
+            .binding(&key)
+            .unwrap()
+            .is_some_and(|b| b.phase == Phase::Active)
+    });
+    let before = sandbox.store.binding(&key).unwrap().unwrap();
+    sandbox.crash(&key);
+    assert_eq!(
+        graveyard::ui::model::collect(&sandbox.store, &[], false)
+            .find(&key)
+            .unwrap()
+            .status,
+        Status::Saved
+    );
+
+    let outcome = effects::startup(&ctx);
+    assert_eq!(
+        outcome.message.as_deref(),
+        Some("resuming 1 coordinator(s)")
+    );
+    wait_for(
+        "the resumed agent to confirm",
+        Duration::from_secs(15),
+        || {
+            sandbox
+                .store
+                .binding(&key)
+                .unwrap()
+                .is_some_and(|b| b.phase == Phase::Active && b.owner_key != before.owner_key)
+        },
+    );
+    assert_eq!(
+        sandbox
+            .store
+            .binding(&key)
+            .unwrap()
+            .unwrap()
+            .session
+            .session_id,
+        before.session.session_id
+    );
+    // Opening it again finds nothing left to resume.
+    assert_eq!(effects::startup(&ctx).message, None);
+}

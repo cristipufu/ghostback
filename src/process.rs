@@ -5,12 +5,29 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const MAX_OUTPUT: usize = 1_048_576;
-struct OwnedChild(Child);
+
+/// A child that is killed and reaped when dropped. With `group`, the child leads
+/// its own process group and the whole group is killed, so helpers it started
+/// do not outlive a timeout.
+struct OwnedChild {
+    child: Child,
+    group: bool,
+}
+
 impl Drop for OwnedChild {
     fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            #[cfg(unix)]
+            if self.group
+                && let Ok(pid) = i32::try_from(self.child.id())
+                && pid > 1
+            {
+                // SAFETY: the child was spawned as the leader of a new group and
+                // has not been reaped, so the group id still names that group.
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
     }
 }
@@ -58,6 +75,31 @@ pub fn output_with(
     env: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<String> {
+    run(program, args, env, timeout, false)
+}
+
+/// Like [`output_with`], but the program runs in its own process group and the
+/// whole group is killed if the deadline passes.
+#[cfg(unix)]
+pub fn output_group(
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<String> {
+    run(program, args, env, timeout, true)
+}
+
+#[cfg(unix)]
+fn run(
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+    group: bool,
+) -> Result<String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
     let started = Instant::now();
     let mut command = Command::new(program);
     command
@@ -68,14 +110,20 @@ pub fn output_with(
     for (key, value) in env {
         command.env(key, value);
     }
-    let mut child = OwnedChild(command.spawn()?);
+    if group {
+        command.process_group(0);
+    }
+    let mut child = OwnedChild {
+        child: command.spawn()?,
+        group,
+    };
     let mut stdout = child
-        .0
+        .child
         .stdout
         .take()
         .ok_or_else(|| invalid("missing subprocess stdout"))?;
     let mut stderr = child
-        .0
+        .child
         .stderr
         .take()
         .ok_or_else(|| invalid("missing subprocess stderr"))?;
@@ -90,19 +138,34 @@ pub fn output_with(
         if !err_done {
             err_done = drain(&mut stderr, &mut err)?;
         }
-        if let Some(status) = child.0.try_wait()?
+        if let Some(status) = child.child.try_wait()?
             && out_done
             && err_done
         {
             break status;
         }
         if started.elapsed() >= timeout {
-            return Err(invalid(format!(
-                "{program} timed out after {} ms",
-                timeout.as_millis()
-            )));
+            return Err(crate::fault(
+                crate::FaultKind::Timeout,
+                format!("{program} timed out after {} ms", timeout.as_millis()),
+            ));
         }
-        std::thread::sleep(Duration::from_millis(5));
+        // Sleep until either pipe has data or closes. The short cap keeps the
+        // exit check and the deadline responsive when a pipe stays quiet.
+        let mut fds = [
+            libc::pollfd {
+                fd: if out_done { -1 } else { stdout.as_raw_fd() },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if err_done { -1 } else { stderr.as_raw_fd() },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: fds is a valid two-element array; a negative fd is ignored by poll.
+        unsafe { libc::poll(fds.as_mut_ptr(), 2, 20) };
     };
     if !status.success() {
         return Err(invalid(format!(
@@ -116,6 +179,16 @@ pub fn output_with(
 #[cfg(not(unix))]
 pub fn output(_program: &str, _args: &[&str], _timeout: Duration) -> Result<String> {
     output_with(_program, _args, &[], _timeout)
+}
+
+#[cfg(not(unix))]
+pub fn output_group(
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<String> {
+    output_with(program, args, env, timeout)
 }
 
 #[cfg(not(unix))]

@@ -1,1099 +1,514 @@
-//! Sidebar for the coordinators this app launched. Board and Fleet stay compiled.
+//! The sidebar: a list of the coordinators Graveyard launched.
+//!
+//! The interface thread only draws and reads keys. A refresh thread rebuilds
+//! the snapshot, and a worker thread carries out effects; both wake the
+//! interface through a pipe. When nothing changes the process sleeps in `poll`.
 
 pub mod canvas;
 pub mod demo;
+pub mod effects;
+pub mod git;
 pub mod input;
-pub mod modals;
+pub mod model;
 pub mod render;
-pub mod snapshot;
 pub mod state;
 
-pub use canvas::*;
-pub use demo::*;
-pub use input::*;
-pub use modals::*;
-pub use render::*;
-pub use snapshot::*;
-pub use state::*;
-
-use std::io::{self, IsTerminal, Read, Write};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use uuid::Uuid;
+use canvas::{Canvas, Hit};
+use effects::{Context, Outcome};
+use model::Snapshot;
+use state::{AppState, Effect, GridLayout, Mode};
 
-use crate::macos::{self, SpawnDisposition};
-use crate::runtime::{self, AgentLaunchOptions, DelegateSpec};
-use crate::sessions::{Store, shell_quote};
-use crate::{Result, app, catalog, invalid};
+use crate::sessions::{Agent, Store};
+use crate::terminal::Terminals;
+use crate::{Result, files, native};
 
-struct TerminalGuard {
-    original: libc::termios,
+const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h";
+const LEAVE: &[u8] = b"\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l\x1b[0m";
+const SPINNER_STEP: Duration = Duration::from_millis(120);
+const REFRESH_EVERY: Duration = Duration::from_millis(1500);
+
+static ORIGINAL: OnceLock<libc::termios> = OnceLock::new();
+static WAKE_WRITE: AtomicI32 = AtomicI32::new(-1);
+static STOP: AtomicBool = AtomicBool::new(false);
+
+/// Puts the terminal back the way it was. Safe to call more than once.
+fn restore_terminal() {
+    // Written to the descriptor itself. The sidebar's own thread holds the
+    // stdout lock for as long as it runs, and a panic on another thread must
+    // still be able to put the terminal back.
+    let mut rest = LEAVE;
+    while !rest.is_empty() {
+        // SAFETY: rest is a readable buffer of the stated length.
+        let wrote = unsafe { libc::write(libc::STDOUT_FILENO, rest.as_ptr().cast(), rest.len()) };
+        if wrote <= 0 {
+            break;
+        }
+        rest = &rest[wrote as usize..];
+    }
+    if let Some(original) = ORIGINAL.get() {
+        // SAFETY: restores settings read from this same descriptor.
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, original) };
+    }
 }
+
+struct TerminalGuard;
 
 impl TerminalGuard {
     fn enter() -> Result<Self> {
         let mut termios = std::mem::MaybeUninit::<libc::termios>::zeroed();
-        // SAFETY: STDIN_FILENO is a valid descriptor and termios is properly sized.
+        // SAFETY: tcgetattr writes a termios for STDIN_FILENO or fails without writing.
         if unsafe { libc::tcgetattr(libc::STDIN_FILENO, termios.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error().into());
         }
-        // SAFETY: tcgetattr succeeded above.
+        // SAFETY: tcgetattr succeeded, so the struct is initialised.
         let original = unsafe { termios.assume_init() };
+        let _ = ORIGINAL.set(original);
         let mut raw = original;
         raw.c_lflag &= !(libc::ECHO | libc::ICANON | libc::ISIG | libc::IEXTEN);
         raw.c_iflag &= !(libc::IXON | libc::ICRNL | libc::BRKINT | libc::INPCK | libc::ISTRIP);
         raw.c_cflag |= libc::CS8;
         raw.c_cc[libc::VMIN] = 0;
         raw.c_cc[libc::VTIME] = 0;
-        // SAFETY: applying validated termios configuration to STDIN_FILENO.
+        // SAFETY: raw is a valid termios derived from the current settings.
         if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &raw) } != 0 {
             return Err(io::Error::last_os_error().into());
         }
+        // A panic must not leave the pane in raw mode on the alternate screen.
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal();
+            previous(info);
+            // A sidebar that lost one of its threads cannot be trusted to act on
+            // a key, and the terminal is already back to normal.
+            std::process::exit(101);
+        }));
         let mut out = io::stdout().lock();
-        out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h")?;
+        out.write_all(ENTER)?;
         out.flush()?;
-        Ok(Self { original })
+        Ok(Self)
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let _ = io::stdout()
-            .write_all(b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[?1049l\x1b[0m");
-        let _ = io::stdout().flush();
-        // SAFETY: restoring saved original termios settings on exit.
-        unsafe {
-            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &self.original);
-        }
+        restore_terminal();
     }
 }
 
-fn terminal_size() -> (u16, u16) {
-    let mut ws = libc::winsize {
+fn terminal_size() -> Option<(u16, u16)> {
+    let mut size = libc::winsize {
         ws_row: 0,
         ws_col: 0,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
-    // SAFETY: TIOCGWINSZ writes only into the stack-allocated winsize struct.
-    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0;
-    if ok && ws.ws_col > 0 && ws.ws_row > 0 {
-        (ws.ws_col, ws.ws_row)
-    } else {
-        (110, 32)
+    // SAFETY: TIOCGWINSZ writes only into the stack-allocated winsize.
+    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } == 0;
+    (ok && size.ws_col > 0 && size.ws_row > 0).then_some((size.ws_col, size.ws_row))
+}
+
+/// Wakes the interface thread from `poll`. Writing one byte is async-signal-safe.
+fn wake() {
+    let fd = WAKE_WRITE.load(Ordering::SeqCst);
+    if fd >= 0 {
+        // SAFETY: fd is the write end of a pipe this process owns; a full pipe
+        // returns EAGAIN, which is fine because a wake is already pending.
+        unsafe { libc::write(fd, [1u8].as_ptr().cast(), 1) };
     }
 }
 
-fn copy_to_clipboard(text: &str) -> Result<()> {
-    let mut child = Command::new("/usr/bin/pbcopy")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(text.as_bytes())?;
+extern "C" fn on_resize(_: libc::c_int) {
+    wake();
+}
+
+extern "C" fn on_stop(_: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+    wake();
+}
+
+/// Creates the wake pipe and returns its read end.
+fn wake_pipe() -> Result<libc::c_int> {
+    let mut fds = [-1 as libc::c_int; 2];
+    // SAFETY: pipe writes two descriptors into the array.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error().into());
     }
-    let status = child.wait()?;
-    if !status.success() {
-        return Err(invalid("pbcopy exited with an error"));
+    for fd in fds {
+        // SAFETY: both descriptors were just created and are owned here.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
     }
+    WAKE_WRITE.store(fds[1], Ordering::SeqCst);
+    for (signal, handler) in [
+        (libc::SIGWINCH, on_resize as extern "C" fn(libc::c_int)),
+        (libc::SIGTERM, on_stop),
+        (libc::SIGHUP, on_stop),
+    ] {
+        // SAFETY: both handlers only store to an atomic and write one byte to a
+        // pipe, which is async-signal-safe.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handler as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
+    Ok(fds[0])
+}
+
+/// What the sidebar remembers between runs.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Preferences {
+    layout: String,
+    agent: Agent,
+}
+
+fn preferences_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("ui.json")
+}
+
+fn load_preferences(state_dir: &Path) -> (GridLayout, Agent) {
+    files::read(&preferences_path(state_dir), 4096)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Preferences>(&bytes).ok())
+        .map(|saved| {
+            (
+                GridLayout::parse(&saved.layout).unwrap_or(GridLayout::Single),
+                saved.agent,
+            )
+        })
+        .unwrap_or((GridLayout::Single, Agent::Claude))
+}
+
+fn save_preferences(state_dir: &Path, state: &AppState) {
+    if state.demo {
+        // The demo changes nothing, on screen or on disk.
+        return;
+    }
+    if let Ok(body) = serde_json::to_vec(&Preferences {
+        layout: state.layout.label().to_owned(),
+        agent: state.last_agent,
+    }) {
+        let _ = files::write_cache(&preferences_path(state_dir), &body);
+    }
+}
+
+fn launch_directory() -> PathBuf {
+    std::env::current_dir()
+        .ok()
+        .map(|dir| dir.canonicalize().unwrap_or(dir))
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// Tells the terminal a coordinator is waiting. Ghostty shows it as a desktop
+/// notification when the window is not in front.
+fn notify(out: &mut impl Write, names: &[String]) {
+    if names.is_empty() {
+        return;
+    }
+    let text: String = names
+        .join(", ")
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(120)
+        .collect();
+    let _ = write!(out, "\x1b]9;{text} is waiting\x07");
+}
+
+pub struct Options {
+    /// Show a sample fleet and change nothing.
+    pub demo: bool,
+    /// Print one frame and exit.
+    pub once: bool,
+}
+
+enum Message {
+    Snapshot(Snapshot),
+    Outcome(Outcome),
+}
+
+struct Job {
+    effect: Option<Effect>,
+    layout: GridLayout,
+}
+
+/// Prints one frame as plain text, for a pipe, a test, or a screenshot.
+fn print_once(store: &Store, options: &Options, out: &mut impl Write) -> Result<()> {
+    let (layout, agent) = load_preferences(&store.directory);
+    let mut state = AppState::new(launch_directory(), layout, agent);
+    state.demo = options.demo;
+    let snapshot = if options.demo {
+        demo::snapshot()
+    } else {
+        model::collect(store, &[], true)
+    };
+    state.apply_snapshot(snapshot);
+    let width = terminal_size().map_or(34, |(width, _)| width.clamp(20, 120));
+    let rows = state
+        .snapshot
+        .coordinators
+        .iter()
+        .map(|coordinator| 2 + coordinator.workers.len())
+        .sum::<usize>();
+    let mut canvas = Canvas::new(width, (rows + 4).clamp(8, 200) as u16);
+    render::render(&mut state, &mut canvas);
+    write!(out, "{}", canvas.render_plain())?;
     Ok(())
 }
 
-pub fn sidebar_launch_command(store: &Store) -> Result<String> {
-    let exe = std::env::current_exe()?;
-    let state_q = shell_quote(&store.directory.to_string_lossy());
-    Ok(format!(
-        "{} --state-dir {state_q} ui --sidebar",
-        shell_quote(&exe.to_string_lossy()),
-    ))
-}
-
-pub fn dock_sidebar(store: &Store) -> Result<Uuid> {
-    let target = macos::current_tty().and_then(|tty| {
-        catalog::lookup(&store.directory, &tty).and_then(|key| Uuid::parse_str(&key).ok())
-    });
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let cmd = sidebar_launch_command(store)?;
-    macos::spawn_surface(target, SpawnDisposition::SplitLeft, &cwd, Some(&cmd))
-}
-
-fn notify_refresh(refresh_tx: Option<&mpsc::Sender<bool>>, scan: bool) {
-    if let Some(tx) = refresh_tx {
-        let _ = tx.send(scan);
-    }
-}
-
-struct SpawnRequest {
-    target: Option<Uuid>,
-    disposition: SpawnDisposition,
-    cwd: PathBuf,
-    command: Option<String>,
-    coordinator: Option<crate::ui::state::CoordinatorSpawn>,
-}
-
-fn handle_spawn_effect(
-    store: &Store,
-    state: &mut AppState,
-    spawn: SpawnRequest,
-    refresh_tx: Option<&mpsc::Sender<bool>>,
-) {
-    let SpawnRequest {
-        target,
-        disposition,
-        cwd,
-        command,
-        coordinator,
-    } = spawn;
-    let self_uuid = state
-        .self_key
-        .as_deref()
-        .and_then(|k| Uuid::parse_str(k).ok());
-    let in_docked_sidebar = state.view == ViewMode::Sidebar && state.self_key.is_some();
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("graveyard"));
-    let acpee_bin = if coordinator.is_some() {
-        match crate::acpee::ensure() {
-            Ok(path) => path,
-            Err(error) => {
-                state.set_toast(error.to_string(), true);
-                return;
-            }
-        }
-    } else {
-        crate::acpee::locate()
-    };
-    if let Some(launch) = &coordinator {
-        if let Err(error) = runtime::prepare_coordinator(
-            &store.directory,
-            launch.agent,
-            &runtime::CoordinatorTarget {
-                key: &launch.key,
-                acpee: &acpee_bin,
-            },
-        ) {
-            state.set_toast(format!("Could not prepare the coordinator: {error}"), true);
-            return;
-        }
-    } else if command.is_some() {
-        let _ = runtime::ensure_mcp_config_file(&exe, &store.directory);
-    }
-    let launching_agent = command.is_some();
-    let pty_id = coordinator
-        .as_ref()
-        .map(|launch| launch.key.clone())
-        .unwrap_or_else(runtime::generate_synthetic_terminal_key);
-    if launching_agent && let Err(error) = crate::enroll::enroll(&store.directory, &pty_id) {
-        state.set_toast(format!("Spawn failed: {error}"), true);
-        return;
-    }
-    let slot_id = runtime::generate_task_id();
-    let label = cwd
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("shell")
-        .to_owned();
-    let managed_pty = runtime::spawn_managed_pty(
-        &exe,
-        &store.directory,
-        &pty_id,
-        &cwd,
-        &label,
-        command.as_deref(),
-    )
-    .ok();
-    let surface_cmd = managed_pty
-        .as_ref()
-        .map(|meta| runtime::build_attach_command(&exe, &store.directory, &meta.pty_id, &slot_id))
-        .or(command);
-
-    if in_docked_sidebar && disposition == SpawnDisposition::NewTab {
-        let sidebar_cmd = sidebar_launch_command(store).unwrap_or_default();
-        match macos::spawn_from_sidebar(target, &cwd, surface_cmd.as_deref(), &sidebar_cmd) {
-            Ok(new_id) => {
-                if launching_agent
-                    && managed_pty.is_none()
-                    && let Err(error) = crate::enroll::enroll(&store.directory, &new_id.to_string())
-                {
-                    state.set_toast(format!("Spawn failed: {error}"), true);
-                    return;
-                }
-                state.should_quit = true;
-            }
-            Err(e) => {
-                if let Some(meta) = managed_pty {
-                    let _ = runtime::kill_pty(&store.directory, &meta.pty_id);
-                }
-                state.set_toast(format!("Spawn failed: {e}"), true);
-            }
-        }
-        return;
-    }
-
-    let splitting_self = target.is_some() && target == self_uuid;
-    let effective_disposition = if splitting_self && disposition == SpawnDisposition::SplitRight {
-        SpawnDisposition::SidebarRight
-    } else {
-        disposition
-    };
-    match macos::spawn_surface(target, effective_disposition, &cwd, surface_cmd.as_deref()) {
-        Ok(new_id) => {
-            if launching_agent
-                && managed_pty.is_none()
-                && let Err(error) = crate::enroll::enroll(&store.directory, &new_id.to_string())
-            {
-                state.set_toast(format!("Spawn failed: {error}"), true);
-                return;
-            }
-            if matches!(
-                effective_disposition,
-                SpawnDisposition::SplitRight
-                    | SpawnDisposition::SidebarRight
-                    | SpawnDisposition::SplitDown
-            ) {
-                state.view = ViewMode::Sidebar;
-                state.auto_sidebar = true;
-            }
-            state.selected_key = Some(new_id.to_string());
-            notify_refresh(refresh_tx, false);
-            state.set_toast(
-                format!(
-                    "Spawned {} ({})",
-                    effective_disposition.label(),
-                    short_key(&new_id.to_string())
-                ),
-                false,
-            );
-        }
-        Err(e) => {
-            if let Some(meta) = managed_pty {
-                let _ = runtime::kill_pty(&store.directory, &meta.pty_id);
-            }
-            state.set_toast(format!("Spawn failed: {e}"), true);
-        }
-    }
-}
-
-fn handle_hide_session(
-    store: &Store,
-    state: &mut AppState,
-    idx: usize,
-    refresh_tx: Option<&mpsc::Sender<bool>>,
-) {
-    let Some(item) = state.snapshot.items.get(idx).cloned() else {
-        return;
-    };
-    if item.is_self_ui {
-        state.set_toast("Cannot hide the Graveyard pane itself", true);
-        return;
-    }
-    if item.is_hidden
-        && let Some(pty_id) = item.pty_id
-    {
-        handle_attach_hidden_pty(store, state, pty_id, item.cwd, item.title, refresh_tx);
-        return;
-    }
-    let self_uuid = state
-        .self_key
-        .as_deref()
-        .and_then(|k| Uuid::parse_str(k).ok());
-    if let Some(ref pty_id) = item.pty_id {
-        let _ = runtime::detach_pty_from_viewports(&store.directory, pty_id);
-        if let Ok(uuid) = Uuid::parse_str(&item.terminal_key) {
-            std::thread::sleep(Duration::from_millis(60));
-            let _ = macos::close_terminal(uuid);
-        }
-        if let Some(side_id) = self_uuid {
-            let _ = macos::focus_terminal(side_id);
-        }
-        state.selected_key = Some(pty_id.clone());
-        notify_refresh(refresh_tx, false);
-        state.set_toast(
-            format!(
-                "Hidden {} from view — agent continues working in background (click to show)",
-                item.agent_label()
-            ),
-            false,
-        );
-    } else if item.window_index.is_some()
-        && let Ok(uuid) = Uuid::parse_str(&item.terminal_key)
-    {
-        if item.resume_command.is_some() || item.agent.is_none() {
-            let _ = macos::close_terminal(uuid);
-            if let Some(side_id) = self_uuid {
-                let _ = macos::focus_terminal(side_id);
-            }
-            notify_refresh(refresh_tx, false);
-            state.set_toast(
-                "Removed pane from view (saved session remains in Graveyard store)",
-                false,
-            );
-        } else {
-            state.set_toast(
-                "Uncaptured external pane cannot be hidden without losing state (use x to close)",
-                true,
-            );
-        }
-    }
-}
-
-fn handle_close_session(
-    store: &Store,
-    state: &mut AppState,
-    idx: usize,
-    refresh_tx: Option<&mpsc::Sender<bool>>,
-) {
-    let Some(item) = state.snapshot.items.get(idx).cloned() else {
-        return;
-    };
-    if item.is_self_ui {
-        state.set_toast("Press q to quit Graveyard", true);
-        return;
-    }
-    let stop_key = item
-        .pty_id
-        .clone()
-        .unwrap_or_else(|| item.binding_key().to_owned());
-    let stop_error = crate::acpee::stop_coordinator(&store.directory, &stop_key).err();
-    if let Some(ref pty_id) = item.pty_id {
-        let _ = runtime::kill_pty(&store.directory, pty_id);
-    }
-    if !item.is_hidden
-        && item.window_index.is_some()
-        && let Ok(uuid) = Uuid::parse_str(&item.terminal_key)
-    {
-        std::thread::sleep(Duration::from_millis(50));
-        let _ = macos::close_terminal(uuid);
-    }
-    if let Some(side_id) = state
-        .self_key
-        .as_deref()
-        .and_then(|k| Uuid::parse_str(k).ok())
-    {
-        let _ = macos::focus_terminal(side_id);
-    }
-    notify_refresh(refresh_tx, false);
-    if let Some(error) = stop_error {
-        state.set_toast(
-            format!("Closed the pane. acpee was not stopped: {error}"),
-            true,
-        );
-    } else {
-        state.set_toast(
-            format!("Closed {} session ({})", item.agent_label(), item.project),
-            false,
-        );
-    }
-}
-
-fn handle_swap_sessions(
-    store: &Store,
-    state: &mut AppState,
-    src_idx: usize,
-    dst_idx: usize,
-    refresh_tx: Option<&mpsc::Sender<bool>>,
-) {
-    if src_idx == dst_idx {
-        return;
-    }
-    let Some(src_item) = state.snapshot.items.get(src_idx).cloned() else {
-        return;
-    };
-    let Some(dst_item) = state.snapshot.items.get(dst_idx).cloned() else {
-        return;
-    };
-    if let (Some(slot_a), Some(slot_b)) = (&src_item.viewport_slot, &dst_item.viewport_slot) {
-        match runtime::swap_viewports(&store.directory, slot_a, slot_b) {
-            Ok(()) => {
-                if let (Ok(u_a), Ok(u_b)) = (
-                    Uuid::parse_str(&src_item.terminal_key),
-                    Uuid::parse_str(&dst_item.terminal_key),
-                ) {
-                    let _ = macos::set_terminal_title(u_a, &dst_item.title);
-                    let _ = macos::set_terminal_title(u_b, &src_item.title);
-                }
-                state.selected_key = src_item
-                    .pty_id
-                    .clone()
-                    .or_else(|| Some(dst_item.terminal_key.clone()));
-                notify_refresh(refresh_tx, false);
-                state.set_toast(
-                    format!("Swapped panes: {} ⇄ {}", src_item.project, dst_item.project),
-                    false,
-                );
-            }
-            Err(e) => state.set_toast(format!("Swap failed: {e}"), true),
-        }
-    } else if let (Some(pty_a), None, Some(slot_b)) = (
-        &src_item.pty_id,
-        &src_item.viewport_slot,
-        &dst_item.viewport_slot,
-    ) {
-        match runtime::reassign_viewport(&store.directory, slot_b, pty_a) {
-            Ok(()) => {
-                if let Ok(u_b) = Uuid::parse_str(&dst_item.terminal_key) {
-                    let _ = macos::set_terminal_title(u_b, &src_item.title);
-                }
-                state.selected_key = Some(pty_a.clone());
-                notify_refresh(refresh_tx, false);
-                state.set_toast(
-                    format!(
-                        "Moved {} into pane ({} hidden in background)",
-                        src_item.project, dst_item.project
-                    ),
-                    false,
-                );
-            }
-            Err(e) => state.set_toast(format!("Move failed: {e}"), true),
-        }
-    } else if let (Some(slot_a), Some(pty_b), None) = (
-        &src_item.viewport_slot,
-        &dst_item.pty_id,
-        &dst_item.viewport_slot,
-    ) {
-        match runtime::reassign_viewport(&store.directory, slot_a, pty_b) {
-            Ok(()) => {
-                if let Ok(u_a) = Uuid::parse_str(&src_item.terminal_key) {
-                    let _ = macos::set_terminal_title(u_a, &dst_item.title);
-                }
-                state.selected_key = Some(pty_b.clone());
-                notify_refresh(refresh_tx, false);
-                state.set_toast(
-                    format!(
-                        "Moved {} into pane ({} hidden in background)",
-                        dst_item.project, src_item.project
-                    ),
-                    false,
-                );
-            }
-            Err(e) => state.set_toast(format!("Move failed: {e}"), true),
-        }
-    } else if src_idx < state.snapshot.items.len() && dst_idx < state.snapshot.items.len() {
-        state.snapshot.items.swap(src_idx, dst_idx);
-        state.selected_index = dst_idx;
-        state.sync_selected_key();
-        state.set_toast(
-            format!("Reordered: {} ⇄ {}", src_item.project, dst_item.project),
-            false,
-        );
-    }
-}
-
-fn handle_place_in_slot(
-    store: &Store,
-    state: &mut AppState,
-    item_idx: usize,
-    slot_idx: usize,
-    refresh_tx: Option<&mpsc::Sender<bool>>,
-) {
-    let Some(item) = state.snapshot.items.get(item_idx).cloned() else {
-        return;
-    };
-    if item.is_self_ui {
-        state.set_toast("This pane is Graveyard.", false);
-        return;
-    }
-    let screens = state.screen_occupants();
-    let Some(target_idx) = screens.get(slot_idx).copied().flatten() else {
-        state.set_toast(
-            format!(
-                "Screen {} is not open. Choose {} and that screen can take this session.",
-                slot_idx + 1,
-                state.screen_layout_label()
-            ),
-            true,
-        );
-        return;
-    };
-    let Some(target) = state.snapshot.items.get(target_idx).cloned() else {
-        return;
-    };
-    let Some(pty_id) = item.pty_id.clone() else {
-        state.set_toast(
-            "Start this agent from Graveyard so it can move between slots.",
-            true,
-        );
-        return;
-    };
-    let Some(target_slot) = target.viewport_slot.clone() else {
-        return;
-    };
-    if item.viewport_slot.as_deref() == Some(target_slot.as_str()) {
-        state.set_toast(format!("{} is already in that slot.", item.project), false);
-        return;
-    }
-    let moved = if let Some(source_slot) = item.viewport_slot.clone() {
-        runtime::swap_viewports(&store.directory, &source_slot, &target_slot).map(|()| {
-            if let (Ok(source_id), Ok(target_id)) = (
-                Uuid::parse_str(&item.terminal_key),
-                Uuid::parse_str(&target.terminal_key),
-            ) {
-                let _ = macos::set_terminal_title(source_id, &target.title);
-                let _ = macos::set_terminal_title(target_id, &item.title);
-            }
-            format!("Swapped {} with {}.", item.project, target.project)
-        })
-    } else {
-        runtime::reassign_viewport(&store.directory, &target_slot, &pty_id).map(|()| {
-            if let Ok(target_id) = Uuid::parse_str(&target.terminal_key) {
-                let _ = macos::set_terminal_title(target_id, &item.title);
-            }
-            format!(
-                "Showing {} in slot {}. {} keeps working in the background.",
-                item.project,
-                slot_idx + 1,
-                target.project
-            )
-        })
-    };
-    match moved {
-        Ok(message) => {
-            state.selected_key = Some(pty_id);
-            notify_refresh(refresh_tx, false);
-            state.set_toast(message, false);
-        }
-        Err(error) => state.set_toast(format!("Could not move that session: {error}"), true),
-    }
-}
-
-fn handle_attach_hidden_pty(
-    store: &Store,
-    state: &mut AppState,
-    pty_id: String,
-    cwd: PathBuf,
-    title: String,
-    refresh_tx: Option<&mpsc::Sender<bool>>,
-) {
-    let right_panes: Vec<_> = state
-        .snapshot
-        .items
-        .iter()
-        .filter(|i| state.is_in_right_pane(i))
-        .cloned()
-        .collect();
-    if right_panes.len() >= state.grid_layout.cells()
-        && let Some(vp_pane) = right_panes
-            .iter()
-            .find(|i| i.focused_in_ghostty && i.viewport_slot.is_some())
-            .or_else(|| right_panes.iter().find(|i| i.viewport_slot.is_some()))
-        && let Some(ref slot) = vp_pane.viewport_slot
-        && runtime::reassign_viewport(&store.directory, slot, &pty_id).is_ok()
-    {
-        if let Ok(uuid) = Uuid::parse_str(&vp_pane.terminal_key) {
-            let _ = macos::set_terminal_title(uuid, &title);
-            let _ = macos::focus_terminal(uuid);
-        }
-        state.selected_key = Some(vp_pane.terminal_key.clone());
-        notify_refresh(refresh_tx, false);
-        state.set_toast(format!("Showing {title} in right pane"), false);
-        return;
-    }
-
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("graveyard"));
-    let slot_id = runtime::generate_task_id();
-    let attach_cmd = runtime::build_attach_command(&exe, &store.directory, &pty_id, &slot_id);
-    let self_uuid = state
-        .self_key
-        .as_deref()
-        .and_then(|k| Uuid::parse_str(k).ok());
-    let target = state.current_tab_spawn_target();
-    let disp = if target.is_some() && target == self_uuid {
-        SpawnDisposition::SidebarRight
-    } else {
-        SpawnDisposition::SplitRight
-    };
-    match macos::spawn_surface(target, disp, &cwd, Some(&attach_cmd)) {
-        Ok(new_id) => {
-            let _ = macos::set_terminal_title(new_id, &title);
-            state.view = ViewMode::Sidebar;
-            state.auto_sidebar = true;
-            state.selected_key = Some(new_id.to_string());
-            notify_refresh(refresh_tx, false);
-            state.set_toast(format!("Re-attached {title} in right pane"), false);
-        }
-        Err(e) => state.set_toast(format!("Attach failed: {e}"), true),
-    }
-}
-
-fn collect_grid_cells(
-    store: &Store,
-    state: &AppState,
-    total_cells: usize,
-) -> (Vec<macos::GridCellSpec>, usize) {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("graveyard"));
-    let default_cwd = state
-        .selected_item()
-        .map(|i| i.cwd.clone())
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
-
-    let mut ordered_ptys = Vec::new();
-    let mut seen_pty = std::collections::HashSet::new();
-    for index in grid_fill_order(&state.snapshot.items) {
-        let Some(item) = state.snapshot.items.get(index) else {
-            continue;
-        };
-        if let Some(pid) = &item.pty_id
-            && seen_pty.insert(pid.clone())
-        {
-            ordered_ptys.push((pid.clone(), item.cwd.clone(), item.title.clone()));
-        }
-    }
-    for meta in runtime::list_live_ptys(&store.directory) {
-        if seen_pty.insert(meta.pty_id.clone()) {
-            let lbl = if meta.label.is_empty() {
-                "shell".to_owned()
-            } else {
-                meta.label
-            };
-            ordered_ptys.push((meta.pty_id, meta.cwd, lbl));
-        }
-    }
-
-    let total_ptys = ordered_ptys.len();
-    let mut cells = Vec::with_capacity(total_cells);
-    for i in 0..total_cells {
-        if let Some((pty_id, cwd, title)) = ordered_ptys.get(i) {
-            let slot_id = runtime::generate_task_id();
-            let cmd = runtime::build_attach_command(&exe, &store.directory, pty_id, &slot_id);
-            cells.push(macos::GridCellSpec {
-                cwd: cwd.clone(),
-                title: title.clone(),
-                command: cmd,
-            });
-        } else {
-            cells.push(macos::GridCellSpec {
-                cwd: default_cwd.clone(),
-                title: String::new(),
-                command: String::new(),
-            });
-        }
-    }
-    (cells, total_ptys)
-}
-
-/// Agents already on screen fill the grid first. Everyone else stays in the list
-/// and keeps running when the grid shrinks.
-pub fn grid_fill_order(items: &[snapshot::FleetItem]) -> Vec<usize> {
-    let mut order: Vec<usize> = items
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| item.pty_id.is_some() && !item.is_self_ui)
-        .map(|(index, _)| index)
-        .collect();
-    order.sort_by_key(|&index| (grid_rank(&items[index]), index));
-    order
-}
-
-fn grid_rank(item: &snapshot::FleetItem) -> u8 {
-    if item.agent.is_some() && item.viewport_slot.is_some() {
-        0
-    } else if item.agent.is_some() && !item.is_hidden {
-        1
-    } else if item.agent.is_some() {
-        2
-    } else if item.viewport_slot.is_some() {
-        3
-    } else if !item.is_hidden {
-        4
-    } else {
-        5
-    }
-}
-
-fn handle_apply_grid_layout(
-    store: &Store,
-    state: &mut AppState,
-    layout: GridLayout,
-    refresh_tx: Option<&mpsc::Sender<bool>>,
-) {
-    let (rows, cols) = layout.dimensions();
-    let total_cells = layout.cells();
-    let (cells, total_ptys) = collect_grid_cells(store, state, total_cells);
-    let shown = cells.iter().filter(|cell| !cell.command.is_empty()).count();
-    if shown == 0 {
-        state.set_toast(
-            "No coordinators to arrange. Press n to start one.".to_owned(),
-            true,
-        );
-        return;
-    }
-
-    if runtime::close_all_viewports(&store.directory).unwrap_or(0) > 0 {
-        std::thread::sleep(Duration::from_millis(75));
-    }
-    let self_uuid = state
-        .self_key
-        .as_deref()
-        .and_then(|k| Uuid::parse_str(k).ok());
-    let side_target = self_uuid.or_else(|| state.current_tab_spawn_target());
-    match macos::apply_grid_layout(side_target, rows, cols, &cells) {
-        Ok(created) => {
-            if let Some(first) = created.first() {
-                state.selected_key = Some(first.to_string());
-            }
-            notify_refresh(refresh_tx, false);
-            let background = total_ptys.saturating_sub(shown);
-            let message = if background == 0 {
-                format!(
-                    "{} is showing {} coordinators.",
-                    layout.short_label(),
-                    shown
-                )
-            } else {
-                format!(
-                    "{} is showing {}. {} keep working in the background. Right-click one to bring it into a slot.",
-                    layout.short_label(),
-                    shown,
-                    background
-                )
-            };
-            state.set_toast(message, false);
-        }
-        Err(e) => state.set_toast(format!("Grid layout failed: {e}"), true),
-    }
-}
-
-fn wait_for_catalog(store: &Store) {
-    let before = catalog::published_at(&store.directory);
-    let _ = catalog::request_rescan(&store.directory);
-    let deadline = Instant::now() + Duration::from_millis(1200);
-    while Instant::now() < deadline {
-        let published = catalog::published_at(&store.directory);
-        if published.is_some() && published != before {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-fn execute_effect(
-    store: &Store,
-    state: &mut AppState,
-    effect: UiEffect,
-    refresh_tx: Option<&mpsc::Sender<bool>>,
-) {
-    let self_uuid = state
-        .self_key
-        .as_deref()
-        .and_then(|k| Uuid::parse_str(k).ok());
-    match effect {
-        UiEffect::None => {}
-        UiEffect::Refresh => {
-            if refresh_tx.is_some() {
-                notify_refresh(refresh_tx, true);
-                state.set_toast("Scanning Ghostty fleet in background…", false);
-            } else {
-                wait_for_catalog(store);
-                if let Ok(snap) = collect_snapshot(store, state.self_key.as_deref()) {
-                    state.update_snapshot(snap);
-                    state.set_toast("Fleet scanned & refreshed", false);
-                }
-            }
-        }
-        UiEffect::Focus(uuid) => {
-            if state.self_key.is_some() {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-                let sidebar_cmd = sidebar_launch_command(store).unwrap_or_default();
-                match macos::focus_from_sidebar(uuid, state.self_key.as_deref(), &cwd, &sidebar_cmd)
-                {
-                    Ok(moved_tab) => {
-                        if moved_tab {
-                            state.should_quit = true;
-                        } else {
-                            state.view = ViewMode::Sidebar;
-                            state.auto_sidebar = true;
-                            state.set_toast(
-                                format!("Showing {} in right pane", short_key(&uuid.to_string())),
-                                false,
-                            );
-                        }
-                    }
-                    Err(e) => state.set_toast(format!("Focus failed: {e}"), true),
-                }
-            } else {
-                match macos::focus_terminal(uuid) {
-                    Ok(()) => state.set_toast(
-                        format!("Focused terminal {}", short_key(&uuid.to_string())),
-                        false,
-                    ),
-                    Err(e) => state.set_toast(format!("Focus failed: {e}"), true),
-                }
-            }
-        }
-        UiEffect::RenameTitle(uuid, title) => match macos::set_terminal_title(uuid, &title) {
-            Ok(()) => {
-                notify_refresh(refresh_tx, false);
-                state.set_toast(
-                    if title.is_empty() {
-                        "Cleared terminal title override".to_owned()
-                    } else {
-                        format!("Set title override to \"{title}\"")
-                    },
-                    false,
-                );
-            }
-            Err(e) => state.set_toast(format!("Rename failed: {e}"), true),
-        },
-        UiEffect::Spawn {
-            target,
-            disposition,
-            cwd,
-            command,
-            coordinator,
-        } => handle_spawn_effect(
-            store,
-            state,
-            SpawnRequest {
-                target,
-                disposition,
-                cwd,
-                command,
-                coordinator,
-            },
-            refresh_tx,
-        ),
-        UiEffect::SpawnChild {
-            parent_key,
-            parent_agent,
-            child_agent,
-            role,
-            goal,
-            cwd,
-        } => {
-            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("graveyard"));
-            let target_uuid = state
-                .current_tab_spawn_target()
-                .or_else(|| Uuid::parse_str(&parent_key).ok());
-            let splitting_self = target_uuid.is_some() && target_uuid == self_uuid;
-            let sidebar_cmd =
-                splitting_self.then(|| sidebar_launch_command(store).unwrap_or_default());
-            match runtime::delegate_task(
-                store,
-                &DelegateSpec {
-                    exe: &exe,
-                    parent_key: Some(&parent_key),
-                    parent_agent,
-                    target_uuid,
-                    child_agent,
-                    role,
-                    raw_prompt: &goal,
-                    options: AgentLaunchOptions::default(),
-                    cwd: &cwd,
-                    no_spawn: false,
-                    sidebar_cmd: sidebar_cmd.as_deref(),
-                },
-            ) {
-                Ok((task, _, child_uuid)) => {
-                    let follow_up = format!(
-                        "graveyard ask --task {} --wait \"Please review my latest updates\"",
-                        task.task_id
-                    );
-                    let _ = copy_to_clipboard(&follow_up);
-                    state.view = ViewMode::Sidebar;
-                    state.auto_sidebar = true;
-                    if let Some(cid) = child_uuid {
-                        state.selected_key = Some(cid.to_string());
-                    }
-                    notify_refresh(refresh_tx, false);
-                    state.set_toast(
-                        format!(
-                            "Paired {} ({}) as #{}. Copied `graveyard ask` command to clipboard.",
-                            child_agent.name().to_uppercase(),
-                            role.label(),
-                            task.task_id
-                        ),
-                        false,
-                    );
-                }
-                Err(e) => state.set_toast(format!("Failed to pair child agent: {e}"), true),
-            }
-        }
-        UiEffect::Retry(target) => match store.retry(target.as_deref()) {
-            Ok(count) => {
-                let _ = app::refresh_ready(store);
-                notify_refresh(refresh_tx, false);
-                state.set_toast(
-                    format!(
-                        "Armed {count} session(s) for retry. Press Enter in the affected terminal."
-                    ),
-                    false,
-                );
-            }
-            Err(e) => state.set_toast(format!("Retry failed: {e}"), true),
-        },
-
-        UiEffect::CopyCommand(cmd) => match copy_to_clipboard(&cmd) {
-            Ok(()) => state.set_toast("Copied exact resume command to clipboard", false),
-            Err(e) => state.set_toast(format!("Clipboard failed: {e}"), true),
-        },
-        UiEffect::HideSession(idx) => handle_hide_session(store, state, idx, refresh_tx),
-        UiEffect::CloseSession(idx) => handle_close_session(store, state, idx, refresh_tx),
-        UiEffect::SwapSessions(src_idx, dst_idx) => {
-            handle_swap_sessions(store, state, src_idx, dst_idx, refresh_tx)
-        }
-        UiEffect::PlaceInSlot { item, slot } => {
-            handle_place_in_slot(store, state, item, slot, refresh_tx)
-        }
-        UiEffect::AttachHiddenPty { pty_id, cwd, title } => {
-            handle_attach_hidden_pty(store, state, pty_id, cwd, title, refresh_tx)
-        }
-        UiEffect::ApplyGridLayout(layout) => {
-            handle_apply_grid_layout(store, state, layout, refresh_tx)
-        }
-    }
-}
-
+/// Opens the sidebar in this terminal.
 pub fn run(
     store: &Store,
-    sidebar: bool,
-    dock: bool,
-    once: bool,
-    demo: bool,
+    options: &Options,
+    terminals: Option<Arc<dyn Terminals>>,
     notice: Option<(String, bool)>,
     out: &mut impl Write,
 ) -> Result<()> {
-    if dock {
-        let id = dock_sidebar(store)?;
-        writeln!(out, "Docked Graveyard in terminal {id}.")?;
-        return Ok(());
+    if options.once || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return print_once(store, options, out);
     }
-
-    let self_tty = macos::current_tty();
-    let snapshot = if demo {
-        demo_snapshot()
-    } else {
-        collect_snapshot_with_tty(store, None, self_tty.as_deref())?
-    };
-    let self_key = snapshot
-        .items
-        .iter()
-        .find(|i| i.is_self_ui)
-        .map(|i| i.terminal_key.clone());
-    // The live app is the sidebar. Board and Fleet stay reachable by assigning `view`.
-    let mut state = AppState::new(snapshot, true, self_key);
-    state.state_dir = Some(store.directory.clone());
-    state.demo_mode = demo;
-    state.clamp_selection();
-    if let Some((text, is_error)) = notice {
-        state.set_toast(text, is_error);
+    let (layout, agent) = load_preferences(&store.directory);
+    let mut state = AppState::new(launch_directory(), layout, agent);
+    state.demo = options.demo;
+    if let Some((text, error)) = notice {
+        state.toast(text, error);
     }
-
-    if once || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        let (w, h) = terminal_size();
-        let width = if sidebar {
-            46
-        } else if once && w <= 80 {
-            124
-        } else {
-            w
-        };
-        let height = if once && h <= 24 { 28 } else { h.clamp(16, 36) };
-        let mut canvas = Canvas::new(width, height);
-        render_app(&state, &mut canvas);
-        write!(
-            out,
-            "{}",
-            canvas.render_snapshot(io::stdout().is_terminal())
-        )?;
-        return Ok(());
-    }
-
+    let wake_read = wake_pipe()?;
     let _guard = TerminalGuard::enter()?;
-    let (refresh_tx, refresh_rx) = mpsc::channel::<bool>();
-    let (snap_tx, snap_rx) = mpsc::channel::<FleetSnapshot>();
-    let bg_store = Store::new(store.directory.clone())?;
-    let bg_self_key = state.self_key.clone();
-    let bg_self_tty = self_tty;
+    let (messages, inbox) = mpsc::channel::<Message>();
+    let (jobs, job_queue) = mpsc::channel::<Job>();
+    let (refresh, refresh_requests) = mpsc::channel::<()>();
+    let mut pending_jobs = 0usize;
 
-    std::thread::spawn(move || {
-        loop {
-            let run_scan = match refresh_rx.recv_timeout(Duration::from_millis(2200)) {
-                Ok(scan) => scan,
-                Err(mpsc::RecvTimeoutError::Timeout) => false,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            };
-            // Drain any duplicate queued refresh triggers
-            let mut force_scan = run_scan;
-            while let Ok(scan) = refresh_rx.try_recv() {
-                force_scan |= scan;
+    if options.demo {
+        state.apply_snapshot(demo::snapshot());
+    } else if let Some(terminals) = terminals {
+        let context = Arc::new(Context::new(
+            Store::new(store.directory.clone())?,
+            std::env::current_exe()?,
+            terminals,
+            native::own_tty(),
+        ));
+        let worker = Arc::clone(&context);
+        let outcomes = messages.clone();
+        let nudge = refresh.clone();
+        std::thread::spawn(move || {
+            for job in job_queue {
+                let outcome = match &job.effect {
+                    Some(effect) => effects::execute(&worker, job.layout, effect),
+                    None => effects::startup(&worker),
+                };
+                if outcomes.send(Message::Outcome(outcome)).is_err() {
+                    break;
+                }
+                let _ = nudge.send(());
+                wake();
             }
-            if force_scan {
-                wait_for_catalog(&bg_store);
-            }
-            if let Ok(snap) =
-                collect_snapshot_with_tty(&bg_store, bg_self_key.as_deref(), bg_self_tty.as_deref())
-                && snap_tx.send(snap).is_err()
-            {
-                break;
-            }
-        }
-    });
-
-    let mut last_tick = Instant::now();
-    let mut prev_cells: Vec<Cell> = Vec::new();
-    let mut prev_size: (u16, u16) = (0, 0);
-
-    while !state.should_quit {
-        while let Ok(snap) = snap_rx.try_recv() {
-            if !state.demo_mode {
-                state.update_snapshot(snap);
-            }
-        }
-
-        let (w, h) = terminal_size();
-        let mut canvas = Canvas::new(w, h);
-        render_app(&state, &mut canvas);
-        if (w, h) != prev_size || canvas.cells != prev_cells {
-            let ansi = canvas.render_ansi();
-            let mut stdout = io::stdout().lock();
-            let _ = stdout.write_all(ansi.as_bytes());
-            let _ = stdout.flush();
-            prev_cells = canvas.cells.clone();
-            prev_size = (w, h);
-        }
-
-        let mut pfd = libc::pollfd {
-            fd: libc::STDIN_FILENO,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: single pollfd on STDIN_FILENO with bounded 60ms timeout.
-        let ready = unsafe { libc::poll(&mut pfd, 1, 60) };
-        if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
-            let mut raw_bytes = Vec::with_capacity(512);
-            let mut chunk = [0u8; 1024];
+        });
+        let reader = Arc::clone(&context);
+        std::thread::spawn(move || {
+            let mut last: Option<Snapshot> = None;
+            let mut pass = 0usize;
             loop {
-                match io::stdin().read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        raw_bytes.extend_from_slice(&chunk[..n]);
-                        if n < chunk.len() {
-                            break;
+                // Subagent status costs one `acpee` run per coordinator, so it is read
+                // on every other pass and carried over in between.
+                let with_workers = pass.is_multiple_of(2);
+                pass += 1;
+                let mut snapshot = model::collect(&reader.store, &reader.surfaces(), with_workers);
+                if !with_workers && let Some(previous) = &last {
+                    for coordinator in &mut snapshot.coordinators {
+                        if let Some(before) = previous.find(&coordinator.key) {
+                            coordinator.workers.clone_from(&before.workers);
                         }
                     }
-                    Err(_) => break,
+                }
+                if last.as_ref() != Some(&snapshot) {
+                    last = Some(snapshot.clone());
+                    if messages.send(Message::Snapshot(snapshot)).is_err() {
+                        break;
+                    }
+                    wake();
+                }
+                match refresh_requests.recv_timeout(REFRESH_EVERY) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-            if !raw_bytes.is_empty() {
-                let (keys, mice) = parse_input_events(&raw_bytes);
-                for k in keys {
-                    let eff = state.handle_key(k, w);
-                    execute_effect(store, &mut state, eff, Some(&refresh_tx));
-                }
-                for m in mice {
-                    let eff = state.handle_mouse(m, &canvas);
-                    execute_effect(store, &mut state, eff, Some(&refresh_tx));
-                }
-            }
-        }
-
-        if last_tick.elapsed() >= Duration::from_millis(160) {
-            state.tick = state.tick.wrapping_add(1);
-            last_tick = Instant::now();
-        }
+        });
+        pending_jobs += 1;
+        state.busy = Some("starting".into());
+        let _ = jobs.send(Job {
+            effect: None,
+            layout: state.layout,
+        });
     }
 
+    let mut parser = input::Parser::default();
+    let mut screen: Option<Canvas> = None;
+    let mut last_tick = Instant::now();
+    let mut dirty = true;
+    let mut buffer = [0u8; 4096];
+
+    while !state.quit && !STOP.load(Ordering::SeqCst) {
+        while let Ok(message) = inbox.try_recv() {
+            dirty = true;
+            match message {
+                Message::Snapshot(snapshot) => {
+                    let waiting = state.apply_snapshot(snapshot);
+                    notify(&mut io::stdout().lock(), &waiting);
+                }
+                Message::Outcome(outcome) => {
+                    pending_jobs = pending_jobs.saturating_sub(1);
+                    if pending_jobs == 0 {
+                        state.busy = None;
+                    }
+                    if let Some(message) = outcome.message {
+                        state.toast(message, outcome.error);
+                    }
+                    if let Some(key) = outcome.select {
+                        state.selected = Some(key);
+                        state.follow_selection = true;
+                    }
+                    if let Some(layout) = outcome.layout {
+                        state.layout = layout;
+                        save_preferences(&store.directory, &state);
+                    }
+                    if let Some(request) = outcome.needs_acpee {
+                        if matches!(state.mode, Mode::Normal) {
+                            state.mode = Mode::ConfirmInstall(request);
+                        } else {
+                            // Another question is on screen. A key meant for it
+                            // must not answer this one.
+                            state.toast("acpee is needed. Press n again to install it.", true);
+                        }
+                    }
+                }
+            }
+        }
+        if state.toast.as_ref().is_some_and(state::Toast::expired) {
+            state.toast = None;
+            dirty = true;
+        }
+        let animating = render::animating(&state);
+        if animating && last_tick.elapsed() >= SPINNER_STEP {
+            state.tick = state.tick.wrapping_add(1);
+            last_tick = Instant::now();
+            dirty = true;
+        }
+        let size = terminal_size().unwrap_or((34, 24));
+        let resized = screen
+            .as_ref()
+            .is_none_or(|shown| (shown.width, shown.height) != size);
+        if dirty || resized || state.repaint {
+            let mut canvas = Canvas::new(size.0, size.1);
+            render::render(&mut state, &mut canvas);
+            let previous = if state.repaint { None } else { screen.as_ref() };
+            let frame = canvas.render_diff(previous);
+            if !frame.is_empty() {
+                let mut stdout = io::stdout().lock();
+                if state.repaint {
+                    let _ = stdout.write_all(b"\x1b[2J");
+                }
+                let _ = stdout.write_all(frame.as_bytes());
+                let _ = stdout.flush();
+            }
+            screen = Some(canvas);
+            state.repaint = false;
+            dirty = false;
+        }
+
+        // Sleep until the next thing that can change the screen.
+        let timeout = if parser.waiting() {
+            Duration::from_millis(30)
+        } else if animating {
+            SPINNER_STEP.saturating_sub(last_tick.elapsed())
+        } else {
+            let toast = state
+                .toast
+                .as_ref()
+                .map(|toast| toast.lifetime().saturating_sub(toast.at.elapsed()));
+            let ages = render::next_age_change(&state).map(Duration::from_secs);
+            [toast, ages]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(Duration::from_secs(3600))
+        };
+        let mut fds = [
+            libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_read,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let millis = timeout.as_millis().clamp(1, 3_600_000) as libc::c_int;
+        // SAFETY: fds holds two open descriptors owned by this process.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, millis) };
+        if ready == 0 {
+            // The wait ended because an age or a message is due to change.
+            dirty = true;
+        }
+        if fds[1].revents & libc::POLLIN != 0 {
+            let mut drain = [0u8; 64];
+            // SAFETY: wake_read is the non-blocking read end of the wake pipe.
+            while unsafe { libc::read(wake_read, drain.as_mut_ptr().cast(), drain.len()) } > 0 {}
+            dirty = true;
+        }
+        let mut events = Vec::new();
+        if fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            break;
+        }
+        if fds[0].revents & libc::POLLIN != 0 {
+            loop {
+                // Read the descriptor itself, so nothing waits in a buffer `poll` cannot see.
+                // SAFETY: buffer is a writable array of the stated length.
+                let count = unsafe {
+                    libc::read(libc::STDIN_FILENO, buffer.as_mut_ptr().cast(), buffer.len())
+                };
+                if count <= 0 {
+                    break;
+                }
+                events.extend(parser.feed(&buffer[..count as usize]));
+                if (count as usize) < buffer.len() {
+                    break;
+                }
+            }
+        } else if parser.waiting() {
+            events.extend(parser.flush());
+        }
+        for event in events {
+            dirty = true;
+            let before = (state.last_agent, state.layout);
+            let hit = |row: u16| -> Option<Hit> {
+                screen.as_ref().and_then(|shown| shown.hit_at(row).cloned())
+            };
+            if let Some(effect) = state.handle(event, hit) {
+                state.busy = Some(effect.label());
+                pending_jobs += 1;
+                let _ = jobs.send(Job {
+                    effect: Some(effect),
+                    layout: state.layout,
+                });
+            }
+            if before != (state.last_agent, state.layout) {
+                save_preferences(&store.directory, &state);
+            }
+        }
+    }
     Ok(())
 }

@@ -1,47 +1,35 @@
-//! Git text parsing and bounded `.git` reads. No store, process table, or Ghostty calls.
+//! The current branch, read from `.git` with bounded reads and no subprocess.
 use std::path::{Path, PathBuf};
 
 use crate::files;
 
-use super::GitInfo;
-
-/// Fast, bounded, zero-subprocess `.git/HEAD` and worktree inspection.
-pub fn resolve_git_info(cwd: &Path) -> Option<GitInfo> {
+/// The branch checked out in `cwd`, or a short commit ID for a detached HEAD.
+pub fn branch(cwd: &Path) -> Option<String> {
     for ancestor in cwd.ancestors().take(8) {
         let dot_git = ancestor.join(".git");
         let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
             continue;
         };
         if meta.is_dir() {
-            let head = read_small_text(&dot_git.join("HEAD"))?;
-            let branch = parse_git_head(&head)?;
-            return Some(GitInfo {
-                branch,
-                is_worktree: false,
-            });
+            return parse_git_head(&read_small_text(&dot_git.join("HEAD"))?);
         }
         if meta.is_file() {
+            // A linked worktree: `.git` is a file that points at its real directory.
             let pointer = read_small_text(&dot_git)?;
             let gitdir = pointer.lines().next()?.strip_prefix("gitdir:")?.trim();
-            let gitdir_path = if Path::new(gitdir).is_absolute() {
+            let gitdir = if Path::new(gitdir).is_absolute() {
                 PathBuf::from(gitdir)
             } else {
                 ancestor.join(gitdir)
             };
-            let head = read_small_text(&gitdir_path.join("HEAD"))?;
-            let branch = parse_git_head(&head)?;
-            return Some(GitInfo {
-                branch,
-                is_worktree: true,
-            });
+            return parse_git_head(&read_small_text(&gitdir.join("HEAD"))?);
         }
     }
     None
 }
 
 fn read_small_text(path: &Path) -> Option<String> {
-    let bytes = files::read(path, 4096).ok()?;
-    String::from_utf8(bytes).ok()
+    String::from_utf8(files::read(path, 4096).ok()?).ok()
 }
 
 pub fn parse_git_head(head: &str) -> Option<String> {

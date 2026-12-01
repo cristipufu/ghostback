@@ -1,4 +1,7 @@
-//! Opt-in read-only capture check under a uniquely named, temporary launchd job.
+//! Opt-in check that the watcher starts under launchd, using a uniquely named, temporary job.
+//!
+//! The job is removed when this program returns. If you interrupt it, remove the
+//! job yourself: `launchctl bootout gui/$(id -u)/dev.graveyard.test.<number>`.
 use graveyard::sessions::Store;
 use graveyard::{Result, files, install, invalid, process};
 use std::path::PathBuf;
@@ -54,15 +57,16 @@ fn run() -> Result<()> {
     let started = Instant::now();
     loop {
         let health = store.health_status().unwrap_or_default();
-        if health.get("watcher").is_some_and(|s| s == "running") {
-            println!(
-                "PASS: temporary launchd helper started and completed native capture without controlling terminals."
-            );
+        if health
+            .get("watcher.process")
+            .is_some_and(|key| graveyard::native::alive(key))
+        {
+            println!("PASS: the watcher started under a temporary launchd job.");
             return Ok(());
         }
         if started.elapsed() > Duration::from_secs(25) {
             return Err(invalid(format!(
-                "login helper did not complete capture: {health:?}"
+                "the watcher did not start under launchd: {health:?}"
             )));
         }
         std::thread::sleep(Duration::from_millis(100));

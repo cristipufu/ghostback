@@ -1,9 +1,64 @@
-//! Durable lifecycle and exclusive restore claims, independent of terminal APIs.
-use crate::sessions::{Session, Store, canonical_terminal_key, list_sessions, persist_session};
-use crate::{Result, invalid};
+//! Durable lifecycle and exclusive resume claims, independent of terminal APIs.
+//!
+//! Every phase change is one guarded statement or one immediate transaction. A
+//! caller states the phase and owner it observed; the write applies only when the
+//! row still matches, so a slow observer cannot undo a newer fact.
+use crate::sessions::{Session, Store, canonical_terminal_key, persist_session, session_from_row};
+use crate::{FaultKind, Result, fault, invalid};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Phase {
+    /// The exact conversation was observed in a live agent.
+    Active,
+    /// A resume was launched and its conversation is not acknowledged yet.
+    Claim,
+    /// Something needs a person. The saved identity is kept.
+    Attention,
+    /// The agent exited or the session was closed on purpose.
+    Retired,
+    /// A person asked for another resume attempt.
+    Retry,
+}
+
+impl Phase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Claim => "claim",
+            Self::Attention => "attention",
+            Self::Retired => "retired",
+            Self::Retry => "retry",
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        match text {
+            "active" => Ok(Self::Active),
+            "claim" => Ok(Self::Claim),
+            "attention" => Ok(Self::Attention),
+            "retired" => Ok(Self::Retired),
+            "retry" => Ok(Self::Retry),
+            _ => Err(invalid(
+                "unknown lifecycle state; refusing automatic recovery",
+            )),
+        }
+    }
+
+    /// A resume may start from these phases.
+    pub const fn resumable(self) -> bool {
+        matches!(self, Self::Active | Self::Retry)
+    }
+}
+
+impl std::fmt::Display for Phase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Binding {
@@ -12,9 +67,12 @@ pub struct Binding {
     pub owner_key: String,
     pub executable: PathBuf,
     pub options: Vec<String>,
-    pub phase: String,
+    pub phase: Phase,
     pub reason: String,
-    pub claim_shell: String,
+    /// Process that launched the resume this row is waiting on. Empty outside a claim.
+    pub claimant: String,
+    /// Unix seconds of the last capture or claim.
+    pub changed_at: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -26,231 +84,411 @@ pub struct Capture {
     pub options: Vec<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureOutcome {
+    Stored,
+    /// The row already says exactly this. Nothing was written.
+    Unchanged,
+    /// The owner is a process this terminal already retired.
+    IgnoredRetired,
+    /// A newer observation from the same owner was already applied.
+    IgnoredStale,
+    /// A resumed agent reported another conversation. The saved identity was kept.
+    Mismatch,
+}
+
+impl CaptureOutcome {
+    pub const fn captured(self) -> bool {
+        matches!(self, Self::Stored | Self::Unchanged)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     Nothing,
-    Retired,
     Launch,
 }
 
-fn valid_phase(phase: &str) -> Result<()> {
-    if !matches!(
-        phase,
-        "active" | "claim" | "attention" | "retired" | "retry"
-    ) {
-        return Err(invalid(
-            "unknown lifecycle state; refusing automatic recovery",
-        ));
-    }
-    Ok(())
+/// The row state a caller observed before asking for a transition.
+#[derive(Clone, Copy, Debug)]
+pub struct Seen<'a> {
+    pub owner: &'a str,
+    pub phase: Phase,
 }
 
-impl Store {
-    pub fn bindings(&self) -> Result<Vec<Binding>> {
-        let Some(db) = self.connect(false)? else {
-            return Ok(Vec::new());
-        };
-        let mut bindings = Vec::new();
-        for session in list_sessions(&db)? {
-            let row = db.query_row("SELECT shell_key,owner_key,executable,options_json,phase,reason,claim_shell FROM runtime WHERE terminal_key=?1",
-                [&session.terminal_key], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?))).optional()?;
-            if let Some((shell_key, owner_key, executable, options, phase, reason, claim_shell)) =
-                row
-            {
-                valid_phase(&phase)?;
-                let options: Vec<String> = serde_json::from_str(&options)?;
-                crate::agents::validate_options(session.agent, &options)?;
-                let executable = PathBuf::from(executable);
-                if !executable.is_absolute() {
-                    return Err(invalid("saved executable is not absolute"));
-                }
-                bindings.push(Binding {
-                    session,
-                    shell_key,
-                    owner_key,
-                    executable,
-                    options,
-                    phase,
-                    reason,
-                    claim_shell,
-                });
-            }
+impl Binding {
+    pub fn seen(&self) -> Seen<'_> {
+        Seen {
+            owner: &self.owner_key,
+            phase: self.phase,
         }
-        Ok(bindings)
+    }
+}
+
+const BINDING_COLUMNS: &str = "s.terminal_key,s.agent,s.session_id,s.cwd,r.shell_key,r.owner_key,\
+     r.executable,r.options_json,r.phase,r.reason,r.claim_shell,r.seen_at";
+
+struct Row {
+    key: String,
+    agent: String,
+    session_id: String,
+    cwd: String,
+    shell_key: String,
+    owner_key: String,
+    executable: String,
+    options: String,
+    phase: String,
+    reason: String,
+    claimant: String,
+    changed_at: i64,
+}
+
+fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
+    Ok(Row {
+        key: row.get(0)?,
+        agent: row.get(1)?,
+        session_id: row.get(2)?,
+        cwd: row.get(3)?,
+        shell_key: row.get(4)?,
+        owner_key: row.get(5)?,
+        executable: row.get(6)?,
+        options: row.get(7)?,
+        phase: row.get(8)?,
+        reason: row.get(9)?,
+        claimant: row.get(10)?,
+        changed_at: row.get(11)?,
+    })
+}
+
+fn binding_from(row: Row) -> Result<Binding> {
+    let session = session_from_row(row.key, &row.agent, &row.session_id, row.cwd)?;
+    let options: Vec<String> = serde_json::from_str(&row.options)?;
+    crate::agents::validate_options(session.agent, &options)?;
+    let executable = PathBuf::from(row.executable);
+    if !executable.is_absolute() {
+        return Err(invalid("saved executable is not absolute"));
+    }
+    Ok(Binding {
+        session,
+        shell_key: row.shell_key,
+        owner_key: row.owner_key,
+        executable,
+        options,
+        phase: Phase::parse(&row.phase)?,
+        reason: row.reason,
+        claimant: row.claimant,
+        changed_at: row.changed_at,
+    })
+}
+
+/// Saved rows this build can no longer use, with the reason. They stay on disk.
+pub type Unreadable = Vec<(String, String)>;
+
+impl Store {
+    /// Every usable binding. A row that fails validation is skipped, not fatal.
+    pub fn bindings(&self) -> Result<Vec<Binding>> {
+        Ok(self.bindings_checked()?.0)
     }
 
-    pub fn capture(&self, capture: &Capture) -> Result<()> {
+    /// Bindings plus the saved rows that failed validation.
+    pub fn bindings_checked(&self) -> Result<(Vec<Binding>, Unreadable)> {
+        let Some(db) = self.connect(false)? else {
+            return Ok(Default::default());
+        };
+        let mut statement = db.prepare(&format!(
+            "SELECT {BINDING_COLUMNS} FROM sessions s JOIN runtime r \
+             ON r.terminal_key=s.terminal_key ORDER BY s.terminal_key"
+        ))?;
+        let rows = statement.query_map([], read_row)?;
+        let mut bindings = Vec::new();
+        let mut unreadable = Vec::new();
+        for row in rows {
+            let row = row?;
+            let key = row.key.clone();
+            match binding_from(row) {
+                Ok(binding) => bindings.push(binding),
+                Err(error) => unreadable.push((key, error.to_string())),
+            }
+        }
+        Ok((bindings, unreadable))
+    }
+
+    pub fn binding(&self, key: &str) -> Result<Option<Binding>> {
+        let Some(db) = self.connect(false)? else {
+            return Ok(None);
+        };
+        let row = db
+            .query_row(
+                &format!(
+                    "SELECT {BINDING_COLUMNS} FROM sessions s JOIN runtime r \
+                     ON r.terminal_key=s.terminal_key WHERE s.terminal_key=?1"
+                ),
+                [canonical_terminal_key(key)],
+                read_row,
+            )
+            .optional()?;
+        row.map(binding_from).transpose()
+    }
+
+    pub fn capture(&self, capture: &Capture) -> Result<CaptureOutcome> {
         self.capture_observed(capture, None)
     }
 
-    pub fn capture_observed(&self, capture: &Capture, tick: Option<u64>) -> Result<()> {
+    pub fn capture_observed(&self, capture: &Capture, tick: Option<u64>) -> Result<CaptureOutcome> {
         capture.session.validate()?;
         let terminal_key = canonical_terminal_key(&capture.session.terminal_key);
         crate::agents::validate_options(capture.session.agent, &capture.options)?;
-        if !capture.executable.is_absolute() {
-            return Err(invalid("agent executable must be absolute"));
-        }
+        let executable = capture
+            .executable
+            .to_str()
+            .filter(|_| capture.executable.is_absolute())
+            .ok_or_else(|| invalid("agent executable must be an absolute UTF-8 path"))?;
+        let options = serde_json::to_string(&capture.options)?;
         let mut db = self
             .connect(true)?
             .ok_or_else(|| invalid("state unavailable"))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let retired_owner: Option<String> = tx
+        let current = tx
             .query_row(
-                "SELECT owner_key FROM runtime WHERE terminal_key=?1 AND phase='retired'",
+                "SELECT r.phase,r.owner_key,r.shell_key,r.executable,r.options_json,r.claim_shell,\
+                 s.agent,s.session_id,s.cwd FROM runtime r JOIN sessions s \
+                 ON s.terminal_key=r.terminal_key WHERE r.terminal_key=?1",
                 [&terminal_key],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if retired_owner.as_deref() == Some(&capture.owner_key) {
-            return Ok(());
-        }
-        if let Some(tick) = tick
-            && !accept_observation(&tx, &terminal_key, &capture.owner_key, tick)?
-        {
-            return Ok(());
-        }
-        let expected=tx.query_row("SELECT s.agent,s.session_id,s.session_file FROM runtime r JOIN sessions s ON s.terminal_key=r.terminal_key WHERE r.terminal_key=?1 AND r.phase IN ('claim','attention') AND r.claim_shell<>''",[&terminal_key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?))).optional()?;
-        if expected.is_some_and(|(agent, id, file)| {
-            agent != capture.session.agent.name()
-                || id != capture.session.session_id.to_string()
-                || file.as_deref()
-                    != capture
-                        .session
-                        .session_file
-                        .as_ref()
-                        .and_then(|p| p.to_str())
-        }) {
-            tx.execute("UPDATE runtime SET phase='attention',reason='The launched agent reported a different conversation. Saved identity was preserved.' WHERE terminal_key=?1",[&terminal_key])?;
-            tx.commit()?;
-            return Err(invalid("restored conversation did not match its claim"));
-        }
-        persist_session(&tx, &capture.session)?;
-        tx.execute("INSERT INTO runtime (terminal_key,shell_key,owner_key,executable,options_json,phase,reason,seen_at)
-            VALUES (?1,?2,?3,?4,?5,'active','',unixepoch()) ON CONFLICT(terminal_key) DO UPDATE SET
-            shell_key=excluded.shell_key,owner_key=excluded.owner_key,executable=excluded.executable,
-            options_json=excluded.options_json,phase='active',reason='',claim_shell='',seen_at=unixepoch()",
-            params![terminal_key,capture.shell_key,capture.owner_key,capture.executable.to_str(),serde_json::to_string(&capture.options)?])?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn prepare(&self, key: &str, shell: &str) -> Result<Decision> {
-        let mut db = self
-            .connect(true)?
-            .ok_or_else(|| invalid("state unavailable"))?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let state = tx
-            .query_row(
-                "SELECT shell_key,phase,claim_shell FROM runtime WHERE terminal_key=?1",
-                [key],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
                     ))
                 },
             )
             .optional()?;
-        if let Some((_, phase, _)) = &state {
-            valid_phase(phase)?;
+        if let Some((phase, owner, ..)) = &current
+            && phase == Phase::Retired.as_str()
+            && owner == &capture.owner_key
+        {
+            return Ok(CaptureOutcome::IgnoredRetired);
         }
-        let decision = match state {
-            None => Decision::Nothing,
-            Some((_, phase, _)) if matches!(phase.as_str(), "retired" | "attention") => {
-                Decision::Nothing
+        if let Some(tick) = tick
+            && !accept_observation(&tx, &terminal_key, &capture.owner_key, tick)?
+        {
+            return Ok(CaptureOutcome::IgnoredStale);
+        }
+        let session_id = capture.session.session_id.to_string();
+        if let Some((phase, _, _, _, _, claimant, agent, id, _)) = &current
+            && matches!(phase.as_str(), "claim" | "attention")
+            && !claimant.is_empty()
+            && (agent != capture.session.agent.name() || id != &session_id)
+        {
+            // The reason is written once, when the resume fails. A row already
+            // marked keeps the reason it has and costs no further write.
+            let marked = tx.execute(
+                "UPDATE runtime SET phase='attention',reason='The launched agent reported a different conversation. Saved identity was preserved.' WHERE terminal_key=?1 AND phase='claim'",
+                [&terminal_key],
+            )?;
+            if marked > 0 || tick.is_some() {
+                tx.commit()?;
             }
-            Some((_, phase, claim)) if phase == "claim" => {
-                if claim != shell {
-                    tx.execute("UPDATE runtime SET phase='attention',reason='Restoration was interrupted. Run graveyard retry, then press Enter in this terminal.' WHERE terminal_key=?1", [key])?;
-                }
-                Decision::Nothing
-            }
-            Some((origin, phase, _)) if phase != "retry" && origin == shell => {
-                tx.execute("UPDATE runtime SET phase='retired',reason='Agent exited in its original shell.' WHERE terminal_key=?1", [key])?;
-                Decision::Retired
-            }
-            Some((_, phase, _)) => {
-                valid_phase(&phase)?;
-                tx.execute("UPDATE runtime SET phase='claim',claim_shell=?2,reason='Waiting for exact conversation acknowledgement.' WHERE terminal_key=?1", params![key,shell])?;
-                Decision::Launch
-            }
-        };
+            return Ok(CaptureOutcome::Mismatch);
+        }
+        if let Some((
+            phase,
+            owner,
+            shell,
+            saved_executable,
+            saved_options,
+            claimant,
+            agent,
+            id,
+            cwd,
+        )) = &current
+            && phase == Phase::Active.as_str()
+            && owner == &capture.owner_key
+            && shell == &capture.shell_key
+            && saved_executable == executable
+            && saved_options == &options
+            && claimant.is_empty()
+            && agent == capture.session.agent.name()
+            && id == &session_id
+            && Some(cwd.as_str()) == capture.session.cwd.to_str()
+        {
+            // Committing a pure observation tick is enough; the binding itself is unchanged.
+            tx.commit()?;
+            return Ok(CaptureOutcome::Unchanged);
+        }
+        persist_session(&tx, &capture.session)?;
+        tx.execute(
+            "INSERT INTO runtime (terminal_key,shell_key,owner_key,executable,options_json,phase,reason,seen_at)
+             VALUES (?1,?2,?3,?4,?5,'active','',unixepoch()) ON CONFLICT(terminal_key) DO UPDATE SET
+             shell_key=excluded.shell_key,owner_key=excluded.owner_key,executable=excluded.executable,
+             options_json=excluded.options_json,phase='active',reason='',claim_shell='',seen_at=unixepoch()",
+            params![
+                terminal_key,
+                capture.shell_key,
+                capture.owner_key,
+                executable,
+                options
+            ],
+        )?;
         tx.commit()?;
-        Ok(decision)
+        Ok(CaptureOutcome::Stored)
+    }
+
+    /// Takes the exclusive right to resume `key`. Only one caller gets `Launch`.
+    ///
+    /// A row already in `claim` is left alone: the watcher decides when a claim
+    /// went stale, so two launchers racing at startup cannot fail each other.
+    pub fn claim(&self, key: &str, claimant: &str) -> Result<Decision> {
+        let key = canonical_terminal_key(key);
+        let db = self
+            .connect(true)?
+            .ok_or_else(|| invalid("state unavailable"))?;
+        let claimed = db.execute(
+            "UPDATE runtime SET phase='claim',claim_shell=?2,seen_at=unixepoch(),
+             reason='Waiting for exact conversation acknowledgement.'
+             WHERE terminal_key=?1 AND phase IN ('active','retry')",
+            params![key, claimant],
+        )?;
+        Ok(if claimed == 1 {
+            Decision::Launch
+        } else {
+            Decision::Nothing
+        })
+    }
+
+    /// Fails a claim this caller holds, for example when the launch itself failed.
+    pub fn fail_claim(&self, key: &str, claimant: &str, reason: &str) -> Result<bool> {
+        let db = self
+            .connect(true)?
+            .ok_or_else(|| invalid("state unavailable"))?;
+        Ok(db.execute(
+            "UPDATE runtime SET phase='attention',reason=?3 WHERE terminal_key=?1 AND phase='claim' AND claim_shell=?2",
+            params![canonical_terminal_key(key), claimant, reason],
+        )? == 1)
+    }
+
+    /// Moves a row to `attention` only while it still has the owner and phase the caller saw.
+    pub fn attention_if(&self, key: &str, seen: Seen<'_>, reason: &str) -> Result<bool> {
+        if seen.phase == Phase::Retired {
+            return Ok(false);
+        }
+        let db = self
+            .connect(true)?
+            .ok_or_else(|| invalid("state unavailable"))?;
+        Ok(db.execute(
+            "UPDATE runtime SET phase='attention',reason=?4 WHERE terminal_key=?1 AND owner_key=?2 AND phase=?3",
+            params![
+                canonical_terminal_key(key),
+                seen.owner,
+                seen.phase.as_str(),
+                reason
+            ],
+        )? == 1)
+    }
+
+    /// Retires a row only while it still has the owner and phase the caller saw.
+    pub fn retire_if(&self, key: &str, seen: Seen<'_>, reason: &str) -> Result<bool> {
+        let db = self
+            .connect(true)?
+            .ok_or_else(|| invalid("state unavailable"))?;
+        Ok(db.execute(
+            "UPDATE runtime SET phase='retired',reason=?4,claim_shell='',seen_at=unixepoch() WHERE terminal_key=?1 AND owner_key=?2 AND phase=?3",
+            params![
+                canonical_terminal_key(key),
+                seen.owner,
+                seen.phase.as_str(),
+                reason
+            ],
+        )? == 1)
+    }
+
+    /// A person closed this session. Whatever phase it was in, it must not come back by itself.
+    pub fn close(&self, key: &str, reason: &str) -> Result<bool> {
+        let db = self
+            .connect(true)?
+            .ok_or_else(|| invalid("state unavailable"))?;
+        Ok(db.execute(
+            "UPDATE runtime SET phase='retired',reason=?2,claim_shell='',seen_at=unixepoch() WHERE terminal_key=?1 AND phase<>'retired'",
+            params![canonical_terminal_key(key), reason],
+        )? == 1)
     }
 
     pub fn clear_selection(&self, key: &str, owner: &str, tick: u64) -> Result<()> {
+        let key = canonical_terminal_key(key);
         let mut db = self
             .connect(true)?
             .ok_or_else(|| invalid("state unavailable"))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !accept_observation(&tx, key, owner, tick)? {
+        if !accept_observation(&tx, &key, owner, tick)? {
             return Ok(());
         }
-        tx.execute("UPDATE runtime SET phase='attention',reason='No persistent conversation is selected. Select a saved conversation in the agent.' WHERE terminal_key=?1 AND phase<>'retired'", [key])?;
+        // Only the process that owns the saved conversation can say it let go of it.
+        tx.execute(
+            "UPDATE runtime SET phase='attention',reason='No persistent conversation is selected. Select a saved conversation in the agent.' WHERE terminal_key=?1 AND owner_key=?2 AND phase='active'",
+            params![key, owner],
+        )?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn attention_if_unchanged(
-        &self,
-        key: &str,
-        owner: &str,
-        phase: &str,
-        reason: &str,
-    ) -> Result<()> {
-        let db = self
-            .connect(true)?
-            .ok_or_else(|| invalid("state unavailable"))?;
-        db.execute("UPDATE runtime SET phase='attention',reason=?4 WHERE terminal_key=?1 AND owner_key=?2 AND phase=?3 AND phase<>'retired'",params![key,owner,phase,reason])?;
-        Ok(())
-    }
-
-    pub fn attention(&self, key: &str, reason: &str) -> Result<()> {
-        let db = self
-            .connect(true)?
-            .ok_or_else(|| invalid("state unavailable"))?;
-        db.execute(
-            "UPDATE runtime SET phase='attention',reason=?2 WHERE terminal_key=?1",
-            params![key, reason],
-        )?;
-        Ok(())
-    }
-
-    pub fn retire(&self, key: &str, reason: &str) -> Result<()> {
-        let db = self
-            .connect(true)?
-            .ok_or_else(|| invalid("state unavailable"))?;
-        db.execute(
-            "UPDATE runtime SET phase='retired',reason=?2 WHERE terminal_key=?1",
-            params![key, reason],
-        )?;
-        Ok(())
-    }
-
+    /// Arms failed sessions for another resume. A resume under way and a retired
+    /// row are not touched. The caller checks first that nothing is still running.
     pub fn retry(&self, key: Option<&str>) -> Result<usize> {
         let key = key.map(canonical_terminal_key);
         let db = self
             .connect(true)?
             .ok_or_else(|| invalid("state unavailable"))?;
-        Ok(db.execute("UPDATE runtime SET phase='retry',reason='Retry armed. Press Enter in the matching terminal.' WHERE (?1 IS NULL OR terminal_key=?1) AND phase IN ('attention','claim')", [key.as_deref()])?)
+        Ok(db.execute(
+            "UPDATE runtime SET phase='retry',reason='Retry armed.',claim_shell='' WHERE (?1 IS NULL OR terminal_key=?1) AND phase='attention'",
+            [key.as_deref()],
+        )?)
     }
 
-    /// Terminals whose next prompt must run recovery: active, claim, or retry.
-    pub fn prompt_terminal_keys(&self) -> Result<Vec<String>> {
+    /// Deletes retired rows older than `max_age_secs` whose key `keep` does not list.
+    pub fn purge_retired(&self, keep: &[String], max_age_secs: i64) -> Result<usize> {
         let Some(db) = self.connect(false)? else {
-            return Ok(Vec::new());
+            return Ok(0);
         };
-        let mut statement = db.prepare(
-            "SELECT terminal_key FROM runtime WHERE phase IN ('active','claim','retry')",
-        )?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
-    }
-
-    pub fn has_prompt_work(&self) -> Result<bool> {
-        Ok(!self.prompt_terminal_keys()?.is_empty())
+        let stale: Vec<String> = {
+            let mut statement = db.prepare(
+                "SELECT terminal_key FROM runtime WHERE phase='retired' AND seen_at < unixepoch()-?1",
+            )?;
+            let rows = statement.query_map([max_age_secs], |row| row.get::<_, String>(0))?;
+            rows.filter_map(std::result::Result::ok)
+                .filter(|key| !keep.iter().any(|kept| kept == key))
+                .collect()
+        };
+        drop(db);
+        if stale.is_empty() {
+            return Ok(0);
+        }
+        let mut db = self
+            .connect(true)?
+            .ok_or_else(|| invalid("state unavailable"))?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut removed = 0;
+        for key in &stale {
+            removed += tx.execute(
+                "DELETE FROM runtime WHERE terminal_key=?1 AND phase='retired'",
+                [key],
+            )?;
+            tx.execute(
+                "DELETE FROM sessions WHERE terminal_key=?1 AND NOT EXISTS (SELECT 1 FROM runtime WHERE terminal_key=?1)",
+                [key],
+            )?;
+            tx.execute(
+                "DELETE FROM observations WHERE terminal_key=?1 AND NOT EXISTS (SELECT 1 FROM runtime WHERE terminal_key=?1)",
+                [key],
+            )?;
+        }
+        tx.commit()?;
+        Ok(removed)
     }
 
     pub fn health(&self, key: &str, value: &str) -> Result<()> {
@@ -264,6 +502,35 @@ impl Store {
         Ok(())
     }
 
+    /// Drops diagnostics for sessions that no longer exist. `keep` lists live terminal keys.
+    pub fn prune_terminal_health(&self, keep: &[String]) -> Result<usize> {
+        let Some(db) = self.connect(false)? else {
+            return Ok(0);
+        };
+        let stale: Vec<String> = {
+            let mut statement = db.prepare("SELECT key FROM health WHERE key LIKE 'terminal.%'")?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.filter_map(std::result::Result::ok)
+                .filter(|key| {
+                    key.strip_prefix("terminal.")
+                        .is_none_or(|terminal| !keep.iter().any(|kept| kept == terminal))
+                })
+                .collect()
+        };
+        drop(db);
+        if stale.is_empty() {
+            return Ok(0);
+        }
+        let db = self
+            .connect(true)?
+            .ok_or_else(|| invalid("state unavailable"))?;
+        let mut removed = 0;
+        for key in stale {
+            removed += db.execute("DELETE FROM health WHERE key=?1", [key])?;
+        }
+        Ok(removed)
+    }
+
     pub fn health_status(&self) -> Result<std::collections::BTreeMap<String, String>> {
         let Some(db) = self.connect(false)? else {
             return Ok(Default::default());
@@ -272,6 +539,15 @@ impl Store {
         let rows = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
+}
+
+/// A mismatch is a per-session outcome. This turns it into an error for callers
+/// that have nothing else to report, such as a strict hook.
+pub fn mismatch() -> crate::Error {
+    fault(
+        FaultKind::Mismatch,
+        "restored conversation did not match its claim",
+    )
 }
 
 // Monotonic UI observations prevent a slow hook from reviving an older selection.
@@ -294,6 +570,9 @@ fn accept_observation(
     {
         return Ok(false);
     }
-    tx.execute("INSERT INTO observations (terminal_key,owner_key,tick) VALUES (?1,?2,?3) ON CONFLICT(terminal_key) DO UPDATE SET owner_key=excluded.owner_key,tick=excluded.tick", params![key,owner,tick.to_string()])?;
+    tx.execute(
+        "INSERT INTO observations (terminal_key,owner_key,tick) VALUES (?1,?2,?3) ON CONFLICT(terminal_key) DO UPDATE SET owner_key=excluded.owner_key,tick=excluded.tick",
+        params![key, owner, tick.to_string()],
+    )?;
     Ok(true)
 }

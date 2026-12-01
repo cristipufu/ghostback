@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use graveyard::agents::{interactive, replay_options};
 use graveyard::bridges::merge_plugin;
-use graveyard::lifecycle::Capture;
+use graveyard::lifecycle::{Capture, CaptureOutcome, Phase, Seen};
 use graveyard::sessions::{Agent, Session, SessionId, Store};
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -30,20 +30,6 @@ fn non_uuid_ids_preserve_case_and_reject_shell_syntax() {
     assert!(SessionId::new(Agent::Claude, "ses_AbC123").is_err());
 }
 #[test]
-fn a_session_file_is_rejected() {
-    let root = TempDir::new().unwrap();
-    let mut session = Session::new(
-        "terminal".into(),
-        Agent::Claude,
-        "00000000-0000-4000-8000-000000000001",
-        root.path().into(),
-    )
-    .unwrap();
-    session.session_file = Some(root.path().join("session.jsonl"));
-    assert!(session.validate().is_err());
-    assert!(session.validate_resume().is_err());
-}
-#[test]
 fn late_ui_observations_cannot_revive_a_cleared_or_switched_session() {
     let root = TempDir::new().unwrap();
     let store = Store::new(root.path().join("state")).unwrap();
@@ -58,8 +44,11 @@ fn late_ui_observations_cannot_revive_a_cleared_or_switched_session() {
     );
     store.capture_observed(&a, Some(10)).unwrap();
     store.clear_selection("terminal", &a.owner_key, 30).unwrap();
-    store.capture_observed(&a, Some(20)).unwrap();
-    assert_eq!(store.bindings().unwrap()[0].phase, "attention");
+    assert_eq!(
+        store.capture_observed(&a, Some(20)).unwrap(),
+        CaptureOutcome::IgnoredStale
+    );
+    assert_eq!(store.bindings().unwrap()[0].phase, Phase::Attention);
     let b = capture(
         Session::new(
             "terminal".into(),
@@ -73,7 +62,7 @@ fn late_ui_observations_cannot_revive_a_cleared_or_switched_session() {
     store.clear_selection("terminal", &a.owner_key, 35).unwrap();
     store.capture_observed(&a, Some(15)).unwrap();
     assert_eq!(store.bindings().unwrap()[0].session, b.session);
-    assert_eq!(store.bindings().unwrap()[0].phase, "active");
+    assert_eq!(store.bindings().unwrap()[0].phase, Phase::Active);
 }
 #[test]
 fn opencode_keeps_only_replayable_options() {
@@ -128,7 +117,7 @@ fn old_schema_is_left_intact() {
         db.execute("INSERT INTO sessions VALUES ('old','claude','00000000-0000-0000-0000-000000000001',?1,'1')",[root.path().to_str().unwrap()]).unwrap();
     }
     let evidence = std::fs::read(store.path()).unwrap();
-    assert!(store.list().is_err());
+    assert!(store.bindings().is_err());
     let new = Session::new(
         "new".into(),
         Agent::Opencode,
@@ -136,7 +125,7 @@ fn old_schema_is_left_intact() {
         root.path().into(),
     )
     .unwrap();
-    assert!(store.record(&new).is_err());
+    assert!(store.capture(&capture(new)).is_err());
     assert_eq!(std::fs::read(store.path()).unwrap(), evidence);
 }
 
@@ -156,14 +145,18 @@ fn watcher_failure_cannot_overwrite_a_newer_bridge_acknowledgement() {
     store.capture(&original).unwrap();
     original.owner_key = "102:3".into();
     store.capture_observed(&original, Some(100)).unwrap();
-    store
-        .attention_if_unchanged("terminal", "101:2", "active", "old scan")
-        .unwrap();
-    assert_eq!(store.bindings().unwrap()[0].phase, "active");
+    let stale = Seen {
+        owner: "101:2",
+        phase: Phase::Active,
+    };
+    assert!(!store.attention_if("terminal", stale, "old scan").unwrap());
+    assert_eq!(store.bindings().unwrap()[0].phase, Phase::Active);
     store.clear_selection("terminal", "102:3", 200).unwrap();
     store.capture_observed(&original, Some(300)).unwrap();
-    store
-        .attention_if_unchanged("terminal", "102:3", "attention", "old scan")
-        .unwrap();
-    assert_eq!(store.bindings().unwrap()[0].phase, "active");
+    let stale = Seen {
+        owner: "102:3",
+        phase: Phase::Attention,
+    };
+    assert!(!store.attention_if("terminal", stale, "old scan").unwrap());
+    assert_eq!(store.bindings().unwrap()[0].phase, Phase::Active);
 }

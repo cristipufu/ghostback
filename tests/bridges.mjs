@@ -47,11 +47,12 @@ test("OpenCode follows the selected TUI route, never unrelated server activity",
 
 test("reporter orders observations, deduplicates, and survives failed child launches", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "graveyard-reporter-"));
-  const previous = process.env.GHOSTTY_SURFACE_ID;
+  const previous = [process.env.GRAVEYARD_TERMINAL_KEY, process.env.GRAVEYARD_HOST_KEY];
   const output = path.join(root, "captures.jsonl");
   const previousOutput = process.env.GRAVEYARD_TEST_CAPTURE;
   try {
-    process.env.GHOSTTY_SURFACE_ID = "1";
+    process.env.GRAVEYARD_TERMINAL_KEY = "0195f2b0-7c10-7000-8000-000000000001";
+    process.env.GRAVEYARD_HOST_KEY = "1234:1";
     process.env.GRAVEYARD_TEST_CAPTURE = output;
     const executable = path.join(root, "capture.js");
     await writeFile(executable, `#!/usr/bin/env node\nconst fs=require('node:fs');let data='';process.stdin.on('data',c=>data+=c);process.stdin.on('end',()=>fs.appendFileSync(process.env.GRAVEYARD_TEST_CAPTURE,data+'\\n'));\n`);
@@ -91,7 +92,9 @@ test("reporter orders observations, deduplicates, and survives failed child laun
     await new Promise(resolve => setTimeout(resolve, 100));
     failed.stop();
   } finally {
-    if (previous === undefined) delete process.env.GHOSTTY_SURFACE_ID; else process.env.GHOSTTY_SURFACE_ID = previous;
+    for (const [index, name] of ["GRAVEYARD_TERMINAL_KEY", "GRAVEYARD_HOST_KEY"].entries()) {
+      if (previous[index] === undefined) delete process.env[name]; else process.env[name] = previous[index];
+    }
     if (previousOutput === undefined) delete process.env.GRAVEYARD_TEST_CAPTURE; else process.env.GRAVEYARD_TEST_CAPTURE = previousOutput;
     await rm(root, { recursive: true, force: true });
   }

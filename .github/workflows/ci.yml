@@ -1,6 +1,8 @@
 name: CI
 on:
   push:
+    branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -29,7 +31,13 @@ jobs:
       - name: Check agent runtime bridges
         if: matrix.os == 'ubuntu-latest'
         run: node --test tests/bridges.mjs
-      - name: Package and enforce size budget
+      - name: Build release and enforce the size budget
+        run: |
+          cargo build --release --locked
+          bytes=$(wc -c < target/release/graveyard | tr -d ' ')
+          echo "release executable: $bytes bytes"
+          test "$bytes" -le 10485760
+      - name: Package
         if: matrix.os == 'macos-26'
         run: |
           sh scripts/package.sh
@@ -62,6 +70,10 @@ jobs:
         with:
           name: graveyard-macos
           path: dist
+      - name: Check the tag names the packaged version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          test "$GITHUB_REF_NAME" = "v$version"
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

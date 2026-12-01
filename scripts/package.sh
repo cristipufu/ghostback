@@ -1,8 +1,9 @@
 #!/bin/sh
 set -eu
 
-# Run from the checkout root. Each archive contains one native architecture.
+# Each archive contains one native architecture.
 # Build dependencies are needed here; end users need only the executable.
+cd "$(dirname "$0")/.."
 host=$(rustc -vV | sed -n 's/^host: //p')
 if [ -z "$host" ]; then
     printf 'Could not determine native Rust architecture.\n' >&2
@@ -25,7 +26,9 @@ mkdir -p "${CARGO_TARGET_DIR:-target}" dist
 staging=$(mktemp -d "${CARGO_TARGET_DIR:-target}/package-$host.XXXXXX")
 trap 'rm -rf "$staging"' EXIT HUP INT TERM
 cp "$binary" LICENSE README.md CONTRIBUTING.md "$staging/"
-cp -R docs "$staging/"
+# The written documentation only. Images and recordings stay in the repository.
+mkdir "$staging/docs"
+cp docs/*.md "$staging/docs/"
 cargo run --locked --example notices -- "$staging/THIRD_PARTY_NOTICES.txt"
 archive="dist/graveyard-$version-$host.tar.gz"
 tar -czf "$archive" -C "$staging" graveyard LICENSE README.md CONTRIBUTING.md docs THIRD_PARTY_NOTICES.txt

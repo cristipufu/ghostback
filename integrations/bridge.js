@@ -9,8 +9,11 @@ function reporter(agent) {
   let stopped = false;
   let last = "";
   let sentAt = 0;
+  let failures = 0;
+  let retryAt = 0;
   let child;
-  const active = Boolean(process.env.GHOSTTY_SURFACE_ID || process.env.GRAVEYARD_HOST_KEY);
+  // Only a session Graveyard launched carries both. Any other session never spawns the helper.
+  const active = Boolean(process.env.GRAVEYARD_TERMINAL_KEY && process.env.GRAVEYARD_HOST_KEY);
 
   function send(payload) {
     if (!active || stopped) return;
@@ -21,6 +24,8 @@ function reporter(agent) {
   }
   function drain() {
     if (running || stopped || !pending) return;
+    // After a failure, wait before trying again: 2 s, 4 s, ... up to 30 s.
+    if (Date.now() < retryAt) return;
     const { body, tick } = pending;
     pending = undefined;
     if (body === last && Date.now() - sentAt < 30000) return;
@@ -38,7 +43,14 @@ function reporter(agent) {
         clearTimeout(timer);
         child = undefined;
         running = false;
-        if (ok) { last = body; sentAt = Date.now(); }
+        if (ok) {
+          last = body; sentAt = Date.now(); failures = 0; retryAt = 0;
+        } else {
+          failures += 1;
+          retryAt = Date.now() + Math.min(30000, 1000 * 2 ** failures);
+          // Keep the newest observation so it is sent once the wait is over.
+          if (!pending) pending = { body, tick };
+        }
         if (pending) drain();
       };
       child.on("error", () => finish(false));

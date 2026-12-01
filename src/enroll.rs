@@ -1,31 +1,16 @@
-//! Terminals whose agent Graveyard launched.
+//! Sessions Graveyard launched.
 //!
-//! Hooks, the watcher, restore, and the fleet consult this set. A terminal
-//! without a mark is left alone. Saved rows stay on disk.
+//! Hooks, the watcher, resume, and the sidebar consult this set. A key without a
+//! mark is left alone. Saved rows for it stay on disk.
 
-use crate::{Result, files, invalid};
+use crate::{FaultKind, Result, fault, files, invalid};
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-/// A hook or restore targeted a terminal Graveyard did not launch.
-#[derive(Debug)]
-pub struct Unmanaged;
-
-impl std::fmt::Display for Unmanaged {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("not a Graveyard session")
-    }
-}
-
-impl std::error::Error for Unmanaged {}
-
+/// The error for a hook or command that targeted a session Graveyard did not launch.
 pub fn unmanaged() -> crate::Error {
-    Box::new(Unmanaged)
-}
-
-pub fn is_unmanaged(error: &crate::Error) -> bool {
-    error.downcast_ref::<Unmanaged>().is_some()
+    fault(FaultKind::Unmanaged, "not a Graveyard session")
 }
 
 fn directory(state: &Path) -> PathBuf {
@@ -36,24 +21,11 @@ fn file_name(key: &str) -> Option<String> {
     Some(Uuid::parse_str(key.trim()).ok()?.to_string())
 }
 
-fn make_dir(path: &Path) -> Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)?;
-    Ok(())
-}
-
-/// Records that Graveyard launched the agent for this terminal. Idempotent.
-pub fn enroll(state: &Path, terminal_key: &str) -> Result<()> {
-    let name =
-        file_name(terminal_key).ok_or_else(|| invalid("enrollment requires a terminal UUID"))?;
+/// Records that Graveyard launched the agent for this session. Idempotent.
+pub fn enroll(state: &Path, key: &str) -> Result<()> {
+    let name = file_name(key).ok_or_else(|| invalid("enrollment requires a session UUID"))?;
     let folder = directory(state);
-    make_dir(&folder)?;
+    files::private_dir(&folder)?;
     let path = folder.join(name);
     if path
         .symlink_metadata()
@@ -67,12 +39,32 @@ pub fn enroll(state: &Path, terminal_key: &str) -> Result<()> {
     files::atomic_write(&path, b"")
 }
 
-pub fn is_enrolled(state: &Path, terminal_key: &str) -> bool {
-    let Some(name) = file_name(terminal_key) else {
+pub fn is_enrolled(state: &Path, key: &str) -> bool {
+    let Some(name) = file_name(key) else {
         return false;
     };
     directory(state)
         .join(name)
         .symlink_metadata()
         .is_ok_and(|meta| meta.file_type().is_file())
+}
+
+/// Removes the mark when a session is closed for good.
+pub fn forget(state: &Path, key: &str) {
+    if let Some(name) = file_name(key) {
+        let _ = fs::remove_file(directory(state).join(name));
+    }
+}
+
+/// Every enrolled key, sorted.
+pub fn list(state: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(directory(state)) else {
+        return Vec::new();
+    };
+    let mut keys: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| file_name(&entry.file_name().to_string_lossy()))
+        .collect();
+    keys.sort();
+    keys
 }

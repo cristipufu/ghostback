@@ -1,4 +1,4 @@
-//! Reads `GRAVEYARD_` environment variables. Empty values count as unset.
+//! Reads `GRAVEYARD_` environment variables and the account home. Empty values count as unset.
 
 use std::ffi::OsString;
 
@@ -16,4 +16,12 @@ pub fn var_os(suffix: &str) -> Option<OsString> {
 
 fn name(suffix: &str) -> String {
     format!("GRAVEYARD_{suffix}")
+}
+
+/// The account's home directory.
+pub fn home() -> crate::Result<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| crate::invalid("HOME is missing"))
 }

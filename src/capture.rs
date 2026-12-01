@@ -1,7 +1,7 @@
 //! Agent-specific identity adapters. All joins are owned-process joins.
-use crate::lifecycle::Capture;
+use crate::lifecycle::{Binding, Capture, Phase};
 use crate::native::Process;
-use crate::sessions::{Agent, Session, Store};
+use crate::sessions::{Agent, Session};
 use crate::{Result, files, invalid, native, process};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -27,6 +27,14 @@ impl Roots {
             claude: root("CLAUDE_CONFIG_DIR", ".claude"),
             codex: root("CODEX_HOME", ".codex"),
             grok: root("GROK_HOME", ".grok"),
+        }
+    }
+
+    /// The same roots with Grok's home replaced, for a coordinator that runs with a private one.
+    pub fn with_grok(&self, home: Option<PathBuf>) -> Self {
+        Self {
+            grok: home.unwrap_or_else(|| self.grok.clone()),
+            ..self.clone()
         }
     }
 }
@@ -212,22 +220,18 @@ pub fn parse_agy_selection(log: &str) -> Result<Selection> {
             .strip_prefix("Streaming conversation ")
             .or_else(|| message.strip_prefix("Starting conversation update stream for "))
         {
-            selected = Selection::Selected(Uuid::parse_str(
-                tail.get(..36)
-                    .ok_or_else(|| invalid("truncated agy conversation ID"))?,
-            )?);
+            if let Some(id) = tail.get(..36).and_then(|text| Uuid::parse_str(text).ok()) {
+                selected = Selection::Selected(id);
+            }
         } else if let Some(tail) = message.strip_prefix("Full redraw completed ")
             && let Some((_, id)) = tail.split_once(" for conversation ")
         {
             let id = id.trim_start();
-            selected = if id.starts_with("(epoch") || id.trim().is_empty() {
-                Selection::Cleared
-            } else {
-                Selection::Selected(Uuid::parse_str(
-                    id.get(..36)
-                        .ok_or_else(|| invalid("truncated agy redraw identity"))?,
-                )?)
-            };
+            if id.starts_with("(epoch") || id.trim().is_empty() {
+                selected = Selection::Cleared;
+            } else if let Some(id) = id.get(..36).and_then(|text| Uuid::parse_str(text).ok()) {
+                selected = Selection::Selected(id);
+            }
         }
     }
     Ok(selected)
@@ -235,95 +239,145 @@ pub fn parse_agy_selection(log: &str) -> Result<Selection> {
 
 pub use crate::agents::replay_options;
 
-pub fn detect_agent(process: &Process) -> Option<crate::sessions::Agent> {
-    use crate::sessions::Agent;
+/// Canonical paths of the agent launchers on PATH. An agent that updates itself
+/// moves its launcher, so the list is resolved again after a short while.
+fn launchers() -> Vec<(Agent, PathBuf)> {
+    type Resolved = Option<(Instant, Vec<(Agent, PathBuf)>)>;
+    static LAUNCHERS: std::sync::Mutex<Resolved> = std::sync::Mutex::new(None);
+    let mut cached = LAUNCHERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, found)) = cached.as_ref()
+        && at.elapsed() < Duration::from_secs(30)
+    {
+        return found.clone();
+    }
+    let mut found = Vec::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        for entry in std::env::split_paths(&path).filter(|entry| entry.is_absolute()) {
+            for agent in Agent::ALL {
+                if let Ok(candidate) = entry.join(agent.name()).canonicalize() {
+                    found.push((agent, candidate));
+                }
+            }
+        }
+    }
+    *cached = Some((Instant::now(), found.clone()));
+    found
+}
+
+/// Command names that are never an agent.
+fn never_an_agent(name: &str) -> bool {
+    matches!(
+        name.trim_start_matches('-'),
+        "zsh" | "bash" | "fish" | "sh" | "login" | "ghostty" | "sshd" | "graveyard"
+    )
+}
+
+/// Names the agent a process is. An agent's command name is often its version
+/// number or its runtime, so the name it was started under decides first.
+pub fn detect_agent(process: &Process) -> Option<Agent> {
     let name = process.name.trim_start_matches('-');
     if let Ok(agent) = Agent::parse(name) {
         return Some(agent);
     }
-    if matches!(
-        name,
-        "zsh" | "bash" | "fish" | "sh" | "login" | "ghostty" | "sshd"
-    ) {
+    if never_an_agent(name) {
         return None;
     }
     if let Some(agent) = process
         .argv
         .first()
-        .and_then(|value| std::path::Path::new(value).file_name())
+        .and_then(|value| Path::new(value).file_name())
         .and_then(|value| value.to_str())
         .and_then(|value| Agent::parse(value).ok())
     {
         return Some(agent);
     }
-    let path = std::env::var_os("PATH")?;
+    // A launcher that is a script or symlink runs under another command name.
     let actual = process.executable.canonicalize().ok()?;
-    [
-        Agent::Agy,
-        Agent::Codex,
-        Agent::Claude,
-        Agent::Grok,
-        Agent::Opencode,
-    ]
-    .into_iter()
-    .find(|agent| {
-        std::env::split_paths(&path)
-            .filter(|entry| entry.is_absolute())
-            .any(|entry| {
-                entry
-                    .join(agent.name())
-                    .canonicalize()
-                    .is_ok_and(|candidate| candidate == actual)
-            })
-    })
+    launchers()
+        .into_iter()
+        .find(|(_, launcher)| *launcher == actual)
+        .map(|(agent, _)| agent)
 }
 
-fn wants_argv(name: &str) -> bool {
-    let name = name.trim_start_matches('-');
-    matches!(name, "node" | "bun" | "graveyard") || crate::sessions::Agent::parse(name).is_ok()
-}
-
-/// Loads argv only when the command name can be an agent, a Node runtime, or graveyard.
+/// Reads a process with its arguments, unless its command name rules out an
+/// agent. The arguments are what tell an interactive agent from a one-shot run.
 pub fn inspect_process(pid: u32) -> Result<Process> {
-    let brief = native::process_identity(pid)?;
-    if wants_argv(&brief.name) {
-        native::process(pid)
+    let brief = native::brief(pid)?;
+    if never_an_agent(&brief.name) {
+        native::process_identity(pid)
     } else {
-        Ok(brief)
+        native::process(pid)
     }
 }
 
+/// The interactive agent running in a session, found by walking down from the
+/// session's first process. The shallowest agent wins and the walk never looks
+/// below it, so an agent's own helpers and one-shot runs are not mistaken for it.
+pub fn find_agent(
+    root: u32,
+    children: &HashMap<u32, Vec<u32>>,
+    inspect: impl Fn(u32) -> Result<Process>,
+) -> Option<(Agent, Process)> {
+    let mut level = vec![root];
+    for _ in 0..8 {
+        let mut next = Vec::new();
+        let mut found = Vec::new();
+        for pid in level.iter().take(64) {
+            let Ok(process) = inspect(*pid) else {
+                continue;
+            };
+            match detect_agent(&process) {
+                Some(agent) => found.push((agent, process)),
+                None => next.extend(children.get(pid).into_iter().flatten().copied()),
+            }
+        }
+        if !found.is_empty() {
+            // Two agents at one depth, or a one-shot run, is not a session Graveyard can name.
+            return match found.as_slice() {
+                [(agent, process)] if crate::agents::interactive(*agent, &process.argv) => {
+                    found.pop()
+                }
+                _ => None,
+            };
+        }
+        if next.is_empty() {
+            return None;
+        }
+        level = next;
+    }
+    None
+}
+
+/// What the owned-process sources say about a session's conversation.
+#[derive(Debug)]
+pub enum Evidence {
+    /// A registry, log, or rollout names the conversation.
+    Fresh(Box<Capture>),
+    /// Only the saved binding vouches for it. There is nothing new to write.
+    Saved,
+    /// No source names a conversation.
+    None,
+}
+
 pub fn resolve(
-    store: &Store,
+    existing: Option<&Binding>,
     roots: &Roots,
     owner: &Process,
     terminal: &str,
     cwd: &Path,
     cache: &mut Cache,
     children: &HashMap<u32, Vec<u32>>,
-) -> Result<Option<Capture>> {
+) -> Result<Evidence> {
     let agent = detect_agent(owner).ok_or_else(|| invalid("not a supported interactive agent"))?;
     let shell = native::shell_ancestor(owner)?;
-    let from_hook = store.bindings()?.into_iter().find(|b| {
-        b.session.terminal_key == terminal && b.owner_key == owner.key() && b.phase == "active"
-    });
-    let mut allow_hook = true;
+    // A binding a lifecycle hook already confirmed for this exact process.
+    let confirmed = existing.filter(|b| b.owner_key == owner.key() && b.phase == Phase::Active);
+    let mut cleared = false;
     let found = match agent {
-        Agent::Opencode => {
-            if let Some(b) = from_hook {
-                if native::process_identity(owner.pid)?.key() != owner.key() {
-                    return Err(invalid("agent process changed during capture"));
-                }
-                return Ok(Some(Capture {
-                    session: b.session,
-                    shell_key: shell.key(),
-                    owner_key: owner.key(),
-                    executable: b.executable,
-                    options: b.options,
-                }));
-            }
-            return Ok(None);
-        }
+        // The UI bridge is the only source for OpenCode.
+        Agent::Opencode => None,
         Agent::Claude => read_optional(
             &roots
                 .claude
@@ -367,67 +421,61 @@ pub fn resolve(
             match ids.into_iter().next() {
                 Some(Selection::Selected(id)) => Some((id, cwd.into())),
                 Some(Selection::Cleared) => {
-                    allow_hook = false;
+                    cleared = true;
                     None
                 }
                 _ => None,
             }
         }
+        // A confirmed Codex binding stands until its next hook; otherwise the
+        // rollout the process holds open names the conversation.
+        Agent::Codex if confirmed.is_some() => None,
         Agent::Codex => {
-            if let Some(binding) = from_hook.as_ref() {
-                Some((
-                    Uuid::parse_str(binding.session.session_id.as_str())?,
-                    binding.session.cwd.clone(),
-                ))
-            } else {
-                let mut paths = cache.open_files(owner)?;
-                // A dedicated app-server can own the rollout instead of the TUI.
-                for child in children.get(&owner.pid).into_iter().flatten() {
-                    if let Ok(info) = inspect_process(*child)
-                        && info.name == "codex"
-                    {
-                        paths.extend(cache.open_files(&info)?);
-                    }
+            let mut paths = cache.open_files(owner)?;
+            // A dedicated app-server can own the rollout instead of the TUI.
+            for child in children.get(&owner.pid).into_iter().flatten() {
+                if let Ok(info) = inspect_process(*child)
+                    && info.name == "codex"
+                {
+                    paths.extend(cache.open_files(&info)?);
                 }
-                let ids: HashSet<_> = paths
-                    .iter()
-                    .filter(|p| p.starts_with(roots.codex.join("sessions")))
-                    .filter_map(|p| {
-                        p.file_stem()?
-                            .to_str()?
-                            .get(p.file_stem()?.to_str()?.len().checked_sub(36)?..)
-                    })
-                    .filter_map(|s| Uuid::parse_str(s).ok())
-                    .collect();
-                if ids.len() > 1 {
-                    return Err(invalid(
-                        "Codex has several loaded conversations; waiting for an exact lifecycle hook",
-                    ));
-                }
-                ids.into_iter().next().map(|id| (id, cwd.into()))
             }
+            let sessions = roots.codex.join("sessions");
+            let ids: HashSet<_> = paths
+                .iter()
+                .filter(|p| p.starts_with(&sessions))
+                .filter_map(|p| {
+                    let stem = p.file_stem()?.to_str()?;
+                    stem.get(stem.len().checked_sub(36)?..)
+                })
+                .filter_map(|s| Uuid::parse_str(s).ok())
+                .collect();
+            if ids.len() > 1 {
+                return Err(invalid(
+                    "Codex has several loaded conversations; waiting for an exact lifecycle hook",
+                ));
+            }
+            ids.into_iter().next().map(|id| (id, cwd.into()))
         }
     };
-    let Some((id, directory)) = found.or_else(|| {
-        from_hook.filter(|_| allow_hook).and_then(|b| {
-            Uuid::parse_str(b.session.session_id.as_str())
-                .ok()
-                .map(|id| (id, b.session.cwd))
-        })
-    }) else {
-        return Ok(None);
+    let Some((id, directory)) = found else {
+        return Ok(if confirmed.is_some() && !cleared {
+            Evidence::Saved
+        } else {
+            Evidence::None
+        });
     };
     // Recheck process identity after reading metadata to defeat PID reuse.
-    if native::process_identity(owner.pid)?.key() != owner.key() {
+    if native::brief(owner.pid)?.key() != owner.key() {
         return Err(invalid("agent process changed during capture"));
     }
-    Ok(Some(Capture {
+    Ok(Evidence::Fresh(Box::new(Capture {
         session: Session::new(terminal.into(), agent, &id.to_string(), directory)?,
         shell_key: shell.key(),
         owner_key: owner.key(),
         executable: owner.executable.clone(),
-        options: replay_options(agent, owner.agent_argv(agent))?,
-    }))
+        options: replay_options(agent, &owner.argv)?,
+    })))
 }
 
 fn read_optional(path: &Path) -> Result<Option<Value>> {
@@ -451,11 +499,4 @@ fn option_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
             arg.strip_prefix(&format!("{flag}="))
         }
     })
-}
-
-pub fn child_pids(pid: u32) -> Result<Vec<u32>> {
-    Ok(native::process_tree()?
-        .get(&pid)
-        .cloned()
-        .unwrap_or_default())
 }

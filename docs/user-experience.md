@@ -1,169 +1,159 @@
 # Using Graveyard
 
-## Open the app
+## Open the sidebar
 
 ```sh
 cargo build --release --locked
 ./target/release/graveyard
 ```
 
-A coordinator needs acpee 0.1.1 or newer. Graveyard installs it, or upgrades an older copy, when you start a coordinator. An already compatible acpee is left alone.
+Run `graveyard` in a Ghostty tab on macOS. That pane becomes the sidebar.
+Outside Ghostty it says so and exits.
 
-`graveyard` is the app. The first launch installs capture for this account and opens the sidebar. Later launches open the sidebar directly. If Ghostty is not running, Graveyard starts it in the background so its saved windows can come back. Each restored shell resumes the agent Graveyard launched in that terminal. The sidebar lists only those sessions. Agents and shells you opened yourself stay out of it.
+The first run lists the files setup will create or modify and asks before it
+changes them. If you decline, the sidebar still opens; conversations are not
+captured until you run `graveyard setup`. After an upgrade, the next
+`graveyard` refreshes the setup without asking, because it only rewrites what
+it already owns.
 
-`graveyard --dock` pins the sidebar on the left of the current tab. `graveyard --demo` previews a sample sidebar and does not change Ghostty. `graveyard setup` is still there when you want to refresh or inspect the installation.
+`graveyard --demo` shows a sample sidebar. Every key works, and nothing is
+launched, closed, rearranged or written.
 
-Setup installs a per-account login helper, shell prompt integration, lifecycle
-hooks, and Ghostty's native window-restoration setting. Homebrew installations
-use the stable `opt/graveyard/bin/graveyard` path. A standalone
-source or archive installation copies its executable to `~/.local/bin/graveyard`.
-Recovery data is stored in `~/Library/Application Support/Graveyard`. The database
-file is `sessions.sqlite3`.
-It merges existing configuration and records its own changes for uninstall.
-Open a new Ghostty tab to load the shell integration.
+## Start a coordinator
 
-Allow macOS Automation access to Ghostty when requested. Codex can also require
-one-time trust for its new hook. Run `graveyard status` to confirm capture.
-Existing Codex sessions using a shared server may require one fresh launch.
+Press `n`. The form shows the directory you launched `graveyard` from and the
+agent you used last.
 
-No Python, uv, Node runtime, tmux, account, or remote service is
-needed to run a built executable. Source builds require Rust and a C compiler
-for bundled SQLite. The published acpee bottle is Apple Silicon on macOS 26.
-Homebrew builds acpee from source on other supported Macs and Linux.
+- `←` `→`, or a digit, picks the agent.
+- `e` edits the directory. A relative path is taken from the launch directory,
+  and `~` is your home.
+- `↵` starts it. `esc` cancels.
 
-## Everyday use
+The coordinator opens in a pane to the right of the sidebar. It is a normal
+interactive session of that agent, with the acpee MCP available in that session
+only. Its subagents are headless; they appear as indented rows under it, with
+the tool each is running. A subagent that needs an answer shows `◆ waiting`.
+Answer it in the coordinator.
 
-The fleet lists the agents Graveyard launched. Open, split, reorder, and close those panes from the fleet. Start an agent with `n`
-in `graveyard`, or with `graveyard delegate`. Graveyard records that
-conversation's exact ID, terminal, directory, process identity, and supported
-launch options. An agent you start yourself stays out of the fleet.
-Several conversations in one repository remain distinct.
+Coordinators need acpee 0.1.1 or newer. If none is installed, Graveyard asks
+before running `brew install cristipufu/tap/acpee`, and the footer shows that
+it is installing. Building acpee from source can take several minutes.
 
-The background helper reads process-owned metadata for terminals Graveyard
-launched. Agent lifecycle hooks still supply the conversation ID for those
-launches, and they ignore every other session. Codex runs through a small
-PATH shim inside Ghostty to keep its server attributable to one terminal.
-Custom functions that bypass PATH should be checked with `status`.
+## Arrange panes
 
-Exiting an agent returns to the original shell and retires that binding. Closing
-a terminal retires its binding after the watcher confirms its disappearance.
-A laptop waking from sleep retains live agents; they are not relaunched.
+The grid is the set of panes to the right of the sidebar. `m` cycles its size:
+`1×1`, `1×2`, `2×1`, `2×2`, `3×3`.
 
-## Sidebar and coordinators
+- `↵` shows the selected coordinator. If it is already on screen, its pane is
+  focused. If the grid has a free slot, it takes it. If the grid is full, it
+  replaces the last slot and the one that was there keeps running, hidden.
+- `1`–`9` puts it in that slot. Two visible coordinators swap.
+- `h` hides its pane.
+- A slot number at the right of a row means that coordinator is on screen.
 
-Run `graveyard` (or `graveyard --dock` to split a 260 px sidebar on the left
-of the active Ghostty tab). The sidebar is the screen. It lists each
-coordinator Graveyard launched and, nested under it, the subagents that
-coordinator spawned through acpee.
+Graveyard closes only the panes it created. Your own panes in the same tab are
+left alone. It never acts on a pane it cannot identify: if the sidebar's own
+pane is not in Ghostty's list yet, it says so and does nothing.
 
-The toolbar shows `1×1`, `1×2`, `2×1`, `2×2`, and `3×3`. Those cells are
-coordinator panes. Choosing a smaller grid closes the extra viewports and
-leaves those coordinators running. They stay in the list with a hidden badge.
-Click a coordinator to select it. A click does not open a split. Right-click a
-coordinator to add it to screen 1 through N of the grid that is open: one
-screen for `1×1`, two for `1×2` or `2×1`, four for `2×2`, and nine for `3×3`.
-The menu also hides it or closes it, and it stays open until you pick an
-action, press Esc, or click outside it. Drag a coordinator onto another to
-swap those panes. The touchpad and mouse wheel scroll the list. Keyboard `j`
-and `k` move the selection. Hide keeps the coordinator working. Close stops
-its pane and asks that coordinator's acpee daemon to stop, so its workers are
-reaped. If the recorded pid is not that daemon, the pane still closes, the
-reason is shown, and the saved coordinator directory stays.
+Hiding a pane, shrinking the grid, closing a pane yourself, or quitting Ghostty
+does not stop an agent.
 
-A subagent row shows its profile, role, status, current tool, and a waiting
-badge. It has no screen. Right-click tells you to answer it in the coordinator
-terminal. Questions and permission prompts stay there.
+## Read the list
 
-- **New coordinator**: Press `n`. Graveyard opens one real harness pane in the
-  directory where `graveyard` was launched. `e` edits that path and `[` / `]`
-  picks another open terminal's directory. The pane is a coordinator: Graveyard
-  injects the acpee MCP for a private state directory and does not inject
-  `graveyard_delegate`. The coordinator starts subagents with acpee. Those
-  subagents are headless ACP processes, not Ghostty panes.
-- **acpee**: Coordinators need `acpee` 0.1.1 or newer. Graveyard installs or
-  upgrades it when a coordinator is launched, and uses a compatible binary
-  unchanged. Each coordinator has its own daemon. Status is read from
-  `acpee status`, which does not start a daemon.
-- **Terminal children**: `graveyard delegate`, `ask`, `reply`, `wait`, and
-  `tasks` still exist for an enrolled terminal child. That path is not what
-  `n` launches.
+Rows stay in launch order. A status change never moves a row.
 
-## Reopening Ghostty
+| Mark | Meaning |
+| --- | --- |
+| `◆` | Waiting for you, with how long |
+| spinner | In a turn, or running the tool named under it |
+| `·` | Running, nothing to report |
+| `▲` | Failed; select it to read the whole reason |
+| `○` | Saved and not running, or the agent exited |
 
-1. Ghostty restores its native windows, tabs, splits, and directories.
-2. Each shell loads its prompt integration.
-3. Graveyard matches that shell's TTY to a saved native terminal UUID.
-4. A new, idle shell atomically claims its saved conversation.
-5. The agent starts with its exact resume ID and supported options.
-6. A lifecycle hook or fresh owned-process observation confirms the conversation.
+The line under a name is the branch and what the agent is doing. The selected
+row shows that text in full. The title line shows how many coordinators are
+waiting, and `u` jumps to the next one. When a coordinator starts waiting,
+Graveyard asks Ghostty to post a notification.
 
-The normal flow needs no per-tab `/resume`, conversation picker, or restore
-button. Graveyard never pastes commands into your terminals. Recovery reloads
-conversation history; it does not checkpoint running tools, preserve network
-connections through reboot, or automatically resubmit interrupted prompts.
+Waiting is reported by the agent itself. Claude Code reports the start and the
+end of each turn, so it shows `◆` and an age. The other agents do not report
+the end of a turn. For them the sidebar shows a running tool or `·`. It does
+not guess.
 
-## Resolving a failure
+## Close a coordinator
 
-Run `graveyard status`. It shows the phase, agent, conversation ID, terminal
-UUID, directory, and reason for an unresolved binding. `graveyard doctor` reports
-tool paths, Ghostty version, installation state, and whether the recorded helper
-process is still alive.
+`x` asks first, and only `y` confirms. Closing asks its acpee daemon to stop,
+stops the agent and everything else started in that session, closes its pane,
+and removes its private directory. A process that ignores the hangup is ended
+after a few seconds. The conversation is retired and will not be resumed.
 
-Restore a missing directory or agent executable, resolve sign-in, or repair the
-reported configuration. Then run:
+The acpee daemon is signalled only when the recorded pid is an `acpee` process
+for that coordinator. If it is not, the session still closes, the message says
+acpee was left running, and the directory is kept.
+
+## After a crash or a reboot
+
+Open Ghostty and run `graveyard`. Coordinators whose processes are gone are
+resumed: each gets a new session with its saved conversation ID and the same
+wiring. They come back hidden; `↵` or `m` puts them on screen.
+
+A resume is complete when the agent reports the same conversation. Until then
+the row shows a spinner and `resuming`. It turns `▲` with a reason when:
+
+- the working directory is missing,
+- the agent exits before confirming, or does not confirm in time,
+- the agent reports a different conversation. The saved ID is kept.
+
+Fix the cause and press `r`, or run `graveyard retry`. A retry does nothing
+while an agent is still running in that session: exit it first. A shell left
+behind by the failed attempt is stopped for you. Resuming reloads the
+conversation. It does not restore a tool that was running, or resubmit a prompt
+that was interrupted.
+
+A resume always runs in the directory the coordinator was started in, wherever
+the agent's tools moved to since.
+
+A coordinator you closed, and an agent you exited yourself, are not resumed.
+Once such a session is gone it leaves the list.
+
+## When something is wrong
 
 ```sh
-graveyard retry
-# Or: graveyard retry --terminal <native-terminal-uuid>
+graveyard status     # each coordinator, its phase, and the reason if it failed
+graveyard doctor     # the installation: setup, watcher, acpee, agents
 ```
 
-Press Enter in each affected terminal. Retry is armed for the next shell prompt;
-it does not interrupt a running program. Retired sessions are not rearmed by a
-blanket retry. An interrupted claim needs this explicit step rather than an
-unbounded automatic retry loop.
+Both exit 1 when something needs attention, and take `--json`. A line under the
+sidebar's title reports a watcher that is not running.
 
-A missing or ambiguous conversation identity is retained as a diagnostic. A newer
-conversation is never substituted. If an executable moved, rerun setup and check
-its path; launch the agent manually once if its old binding still points at a
-removed executable.
+If macOS blocks automation of Ghostty, the footer says so and names the setting:
+System Settings, Privacy & Security, Automation.
 
-## Configuration and removal
+## Setup and removal
 
-Setup supports zsh and bash, `ZDOTDIR` within the account home, Ghostty's normal
-macOS/XDG config locations, and `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`, and `OPENCODE_CONFIG_DIR`.
-OpenCode honors
-`XDG_CONFIG_HOME`; existing JSONC comments and other plugins are preserved.
-See [agent compatibility](agents.md) for bridge requirements and excluded modes.
-Use absolute configuration-root paths. Fish, remote SSH hosts, and native Linux
-recovery are outside this release's support scope.
+`graveyard setup` installs or refreshes the agent hooks and the watcher.
+`graveyard setup --dry-run` prints what it would create, modify or delete.
 
-`graveyard uninstall` removes managed shell blocks, hooks, login integration,
-and unchanged owned executable files. It keeps recovery state and modified or
-unowned files. Open a new
-shell afterward to discard functions already loaded into existing shell processes.
+Setup edits only:
 
-For an upgrade, rebuild this tree and run `graveyard setup`.
-Restart OpenCode to load an updated bridge.
-Existing agents continue running.
+- the hook configuration of Claude Code, Codex and agy, for the ones installed;
+- OpenCode's TUI plugin list, if OpenCode is installed;
+- `~/Library/LaunchAgents/dev.graveyard.agent.plist`;
+- `~/.local/bin/graveyard`, for a source build.
 
-## Release acceptance scenario
+It honours `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`,
+`OPENCODE_CONFIG_DIR` and `XDG_CONFIG_HOME`. It follows a symlinked
+configuration file and edits the file it points to. It does not edit shell
+startup files or Ghostty's configuration; if an earlier version added blocks
+there, setup removes them.
 
-Use a disposable account or VM for destructive qualification:
+`graveyard uninstall` removes the hooks, the watcher and the executable copy.
+It deletes a configuration file only if setup created it and nothing else is in
+it. Saved sessions stay in `~/Library/Application Support/Graveyard`.
 
-1. Start eight mixed-agent conversations, including several of one agent in the
-   same repository, plus an ordinary shell and a split terminal.
-2. Switch a conversation inside each agent; confirm `status` changes its exact ID.
-3. Exit one agent deliberately, close one tab, and reorder the others.
-4. Quit/reopen Ghostty, then repeat with an actual macOS restart and sleep/wake.
-5. Compare every restored terminal UUID and conversation ID. Require zero
-   duplicate launches and no unintended resurrection.
-6. Repeat with delayed shell startup, a missing worktree, a moved CLI, expired
-   authentication, Automation denial, and a helper crash during recovery.
-7. Repair failed cases and retry. Successful terminals must not launch again.
-8. Install/uninstall over existing hooks and shell customizations, then verify
-   the packaged, signed build under a clean login environment.
+Install an agent after setup and the next `graveyard` adds its hook.
 
-The automated native fixture uses its own Ghostty window, generated shell
-integration, and fake agents. It verifies command launch and acknowledgement
-without sending input to existing user terminals. It does not replace the
-real reboot and authenticated-agent release matrix.
+## Scope
+
+macOS, Ghostty 1.4 or newer. Remote SSH sessions and Linux are not supported.
+See [agent compatibility](agents.md) for what each agent supports.

@@ -1,0 +1,512 @@
+//! Drawing the sidebar: a title line, one block per coordinator, and a footer.
+//!
+//! It is laid out for a narrow pane first. Colour marks status only; everything
+//! else uses the terminal's own foreground, bold and dim.
+
+use super::canvas::{Canvas, Color, Hit, Style, text_width, truncate_start};
+use super::model::{Coordinator, Status};
+use super::state::{AppState, Mode, NewForm};
+use crate::activity;
+use crate::sessions::Agent;
+
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+const MIN_WIDTH: u16 = 20;
+const MIN_HEIGHT: u16 = 6;
+
+const HELP: [(&str, &str); 11] = [
+    ("j k", "move"),
+    ("↵", "show, or focus"),
+    ("1-9", "put in that slot"),
+    ("h", "hide the pane"),
+    ("x", "close and stop"),
+    ("n", "new coordinator"),
+    ("m", "grid size"),
+    ("u", "next waiting"),
+    ("r", "retry or resume"),
+    ("/", "filter"),
+    ("q", "quit"),
+];
+
+fn glyph(status: Status, tick: usize) -> (char, Style) {
+    match status {
+        Status::Waiting => ('◆', Style::fg(Color::YELLOW).bold()),
+        Status::Working => (SPINNER[tick % SPINNER.len()], Style::fg(Color::GREEN)),
+        Status::Starting => (SPINNER[tick % SPINNER.len()], Style::DIM),
+        Status::Idle => ('·', Style::DIM),
+        Status::Failed => ('▲', Style::fg(Color::RED).bold()),
+        Status::Exited | Status::Saved => ('○', Style::DIM),
+    }
+}
+
+/// `12s`, `4m`, `3h`, `2d`.
+pub fn age(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    match seconds {
+        0..=59 => format!("{seconds}s"),
+        60..=3599 => format!("{}m", seconds / 60),
+        3600..=86_399 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86_400),
+    }
+}
+
+/// How long until some age on screen changes its text, in seconds.
+pub fn next_age_change(state: &AppState) -> Option<u64> {
+    let now = activity::now();
+    state
+        .snapshot
+        .coordinators
+        .iter()
+        .filter_map(|coordinator| coordinator.since)
+        .map(|since| {
+            let elapsed = now.saturating_sub(since).max(0);
+            match elapsed {
+                0..=59 => 1,
+                60..=3599 => 60 - elapsed % 60,
+                _ => 3600 - elapsed % 3600,
+            }
+        })
+        .min()
+        .map(|seconds| seconds.max(1) as u64)
+}
+
+/// True while something on screen is animating.
+pub fn animating(state: &AppState) -> bool {
+    state.busy.is_some()
+        || !state.loaded
+        || state
+            .snapshot
+            .coordinators
+            .iter()
+            .any(|c| matches!(c.status, Status::Working | Status::Starting))
+}
+
+/// Breaks `text` at spaces into at most `max_lines` rows of `width` columns.
+/// What does not fit is cut on the last row.
+fn wrap(text: &str, width: usize, max_lines: usize) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let gap = usize::from(!current.is_empty());
+        if !current.is_empty() && text_width(&current) + gap + text_width(word) > width {
+            rows.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.is_empty() {
+        rows.push(current);
+    }
+    if rows.len() > max_lines {
+        // Keep the overflow on the last row so `put` marks it with an ellipsis.
+        let rest = rows.split_off(max_lines.max(1) - 1).join(" ");
+        rows.push(rest);
+    }
+    rows
+}
+
+enum Line<'a> {
+    Title(&'a Coordinator),
+    Detail(&'a Coordinator, String),
+    Worker(&'a crate::acpee::Subagent, bool),
+}
+
+fn detail_text(coordinator: &Coordinator) -> String {
+    match (&coordinator.branch, coordinator.detail.is_empty()) {
+        (Some(branch), false) => format!("{branch} · {}", coordinator.detail),
+        (Some(branch), true) => branch.clone(),
+        (None, _) => coordinator.detail.clone(),
+    }
+}
+
+/// One block per coordinator. The selected one shows its whole detail, wrapped;
+/// the others keep to one detail line so the list stays compact.
+fn lines<'a>(visible: &[&'a Coordinator], selected: Option<&str>, width: usize) -> Vec<Line<'a>> {
+    let mut out = Vec::new();
+    for coordinator in visible {
+        out.push(Line::Title(coordinator));
+        let detail = detail_text(coordinator);
+        if selected == Some(coordinator.key.as_str()) {
+            for row in wrap(&detail, width, 3) {
+                out.push(Line::Detail(coordinator, row));
+            }
+        } else if !detail.is_empty() {
+            out.push(Line::Detail(coordinator, detail));
+        }
+        let last = coordinator.workers.len().saturating_sub(1);
+        for (index, worker) in coordinator.workers.iter().enumerate() {
+            out.push(Line::Worker(worker, index == last));
+        }
+    }
+    out
+}
+
+/// Draws the whole sidebar for `state`.
+pub fn render(state: &mut AppState, canvas: &mut Canvas) {
+    let (width, height) = (canvas.width, canvas.height);
+    if width < MIN_WIDTH || height < MIN_HEIGHT {
+        canvas.put(0, 0, width, "too small", Style::DIM);
+        return;
+    }
+    header(state, canvas);
+    let footer_height = footer(state, canvas);
+    let top = 2u16;
+    let bottom = height.saturating_sub(footer_height);
+    if bottom <= top {
+        return;
+    }
+    if state.mode == Mode::Help {
+        help(canvas, top, bottom);
+        return;
+    }
+    body(state, canvas, top, bottom);
+}
+
+fn header(state: &AppState, canvas: &mut Canvas) {
+    let width = canvas.width;
+    let used = canvas.put(1, 0, width - 2, "graveyard", Style::BOLD);
+    if state.demo {
+        canvas.put(
+            2 + used,
+            0,
+            width.saturating_sub(3 + used),
+            "demo",
+            Style::DIM,
+        );
+    } else if state.layout.cells() > 1 {
+        canvas.put(
+            2 + used,
+            0,
+            width.saturating_sub(3 + used),
+            state.layout.label(),
+            Style::DIM,
+        );
+    }
+    let waiting = state.snapshot.waiting();
+    if waiting > 0 {
+        canvas.put_right(
+            width - 1,
+            0,
+            width / 2,
+            &format!("{waiting} waiting"),
+            Style::fg(Color::YELLOW),
+        );
+    }
+    if let Some(notice) = state.snapshot.notices.first() {
+        canvas.put(
+            1,
+            1,
+            width - 2,
+            &format!("▲ {notice}"),
+            Style::fg(Color::YELLOW),
+        );
+    }
+}
+
+fn body(state: &mut AppState, canvas: &mut Canvas, top: u16, bottom: u16) {
+    let width = canvas.width;
+    let room = usize::from(bottom - top);
+    let visible = state.visible();
+    if visible.is_empty() {
+        let message = if !state.loaded {
+            "loading"
+        } else if !state.filter.is_empty() {
+            "nothing matches the filter"
+        } else {
+            "no coordinators yet"
+        };
+        canvas.put(1, top + 1, width - 2, message, Style::DIM);
+        if state.loaded && state.filter.is_empty() {
+            canvas.put(1, top + 3, width - 2, "n  start one here", Style::PLAIN);
+        }
+        return;
+    }
+    let selected = state.selected.clone();
+    let slots: Vec<String> = state
+        .snapshot
+        .slots()
+        .iter()
+        .map(|coordinator| coordinator.key.clone())
+        .collect();
+    let all = lines(
+        &visible,
+        selected.as_deref(),
+        usize::from(width.saturating_sub(4)),
+    );
+    // The lines of the selected coordinator, so scrolling can keep them on screen.
+    let mut span: Option<(usize, usize)> = None;
+    let mut owner: Option<&str> = None;
+    for (index, line) in all.iter().enumerate() {
+        if let Line::Title(coordinator) = line {
+            owner = Some(coordinator.key.as_str());
+        }
+        if owner.is_some() && owner == selected.as_deref() {
+            span = Some(span.map_or((index, index + 1), |(start, _)| (start, index + 1)));
+        }
+    }
+    let max_scroll = all.len().saturating_sub(room);
+    let scroll = if state.follow_selection {
+        match span {
+            Some((start, end)) if end > state.scroll + room => end.saturating_sub(room).min(start),
+            Some((start, _)) if start < state.scroll => start,
+            _ => state.scroll,
+        }
+    } else {
+        state.scroll
+    }
+    .min(max_scroll);
+    let now = activity::now();
+    let tick = state.tick;
+    for (offset, line) in all.iter().skip(scroll).take(room).enumerate() {
+        let y = top + offset as u16;
+        match line {
+            Line::Title(coordinator) => {
+                let is_selected = selected.as_deref() == Some(coordinator.key.as_str());
+                let slot = slots.iter().position(|key| key == &coordinator.key);
+                title_line(canvas, y, coordinator, is_selected, slot, now, tick);
+                canvas.hit_row(y, Hit::Coordinator(coordinator.key.clone()));
+            }
+            Line::Detail(coordinator, text) => {
+                let style = match coordinator.status {
+                    Status::Failed => Style::fg(Color::RED),
+                    Status::Waiting => Style::fg(Color::YELLOW),
+                    _ => Style::DIM,
+                };
+                if selected.as_deref() == Some(coordinator.key.as_str()) {
+                    canvas.put(0, y, 1, "▌", Style::fg(Color::BLUE));
+                }
+                canvas.put(3, y, width.saturating_sub(4), text, style);
+                canvas.hit_row(y, Hit::Coordinator(coordinator.key.clone()));
+            }
+            Line::Worker(worker, last) => {
+                let branch = if *last { "└" } else { "├" };
+                canvas.put(3, y, 1, branch, Style::DIM);
+                let used = canvas.put(
+                    5,
+                    y,
+                    width.saturating_sub(6) / 2,
+                    &worker.name,
+                    Style::PLAIN,
+                );
+                let (text, style) = if worker.waiting {
+                    ("◆ waiting".to_owned(), Style::fg(Color::YELLOW))
+                } else {
+                    (
+                        worker
+                            .current_tool
+                            .clone()
+                            .unwrap_or_else(|| worker.status.clone()),
+                        Style::DIM,
+                    )
+                };
+                let x = 6 + used;
+                canvas.put(x, y, width.saturating_sub(x + 1), &text, style);
+            }
+        }
+    }
+    if all.len() > room && room >= 2 {
+        // A one-column scroll position mark on the right edge.
+        let thumb = (room * room / all.len()).max(1);
+        let start = scroll * (room - thumb) / max_scroll.max(1);
+        for row in start..start + thumb {
+            canvas.put(width - 1, top + row as u16, 1, "▕", Style::DIM);
+        }
+    }
+    state.scroll = scroll;
+}
+
+fn title_line(
+    canvas: &mut Canvas,
+    y: u16,
+    coordinator: &Coordinator,
+    selected: bool,
+    slot: Option<usize>,
+    now: i64,
+    tick: usize,
+) {
+    let width = canvas.width;
+    if selected {
+        canvas.put(0, y, 1, "▌", Style::fg(Color::BLUE));
+    }
+    let (mark, mark_style) = glyph(coordinator.status, tick);
+    canvas.put(1, y, 1, &mark.to_string(), mark_style);
+    // Right side: agent, age, slot. The agent name is the first thing to go when narrow.
+    let mut right = String::new();
+    if width >= 28 {
+        right.push_str(coordinator.agent.name());
+    }
+    if let Some(since) = coordinator.since {
+        if !right.is_empty() {
+            right.push(' ');
+        }
+        right.push_str(&age(now.saturating_sub(since)));
+    }
+    let slot_text = slot.map(|index| (index + 1).to_string());
+    let slot_width = slot_text.as_deref().map_or(0, |text| text_width(text) + 1) as u16;
+    let right_edge = width - 1 - slot_width;
+    let right_start = canvas.put_right(right_edge, y, width / 2, &right, Style::DIM);
+    if let Some(text) = &slot_text {
+        canvas.put(width - 1 - text_width(text) as u16, y, 2, text, Style::BOLD);
+    }
+    let name_room = right_start.saturating_sub(4);
+    let style = if selected { Style::BOLD } else { Style::PLAIN };
+    canvas.put(3, y, name_room, &coordinator.project, style);
+}
+
+fn help(canvas: &mut Canvas, top: u16, bottom: u16) {
+    let width = canvas.width;
+    for (index, (keys, action)) in HELP.iter().enumerate() {
+        let y = top + index as u16;
+        if y >= bottom {
+            break;
+        }
+        canvas.put(1, y, 4, keys, Style::BOLD);
+        canvas.put(6, y, width.saturating_sub(7), action, Style::PLAIN);
+    }
+}
+
+/// Draws the footer and returns how many rows it took.
+fn footer(state: &AppState, canvas: &mut Canvas) -> u16 {
+    let (width, height) = (canvas.width, canvas.height);
+    let last = height - 1;
+    let room = width - 2;
+    match &state.mode {
+        Mode::Filter => {
+            canvas.put(1, last, room, &format!("/{}█", state.filter), Style::PLAIN);
+            1
+        }
+        Mode::ConfirmClose(key) => {
+            let name = state
+                .snapshot
+                .find(key)
+                .map_or("this session", |coordinator| coordinator.project.as_str());
+            canvas.put(
+                1,
+                last - 1,
+                room,
+                &format!("close {name}?"),
+                Style::fg(Color::RED),
+            );
+            canvas.put(1, last, room, "y stops it   any key keeps it", Style::DIM);
+            2
+        }
+        Mode::ConfirmInstall(_) => {
+            canvas.put(
+                1,
+                last - 1,
+                room,
+                "install acpee with Homebrew?",
+                Style::PLAIN,
+            );
+            canvas.put(1, last, room, "y installs   any key cancels", Style::DIM);
+            2
+        }
+        Mode::New(form) => new_form(form, canvas),
+        Mode::Help => {
+            canvas.put(1, last, room, "any key closes this", Style::DIM);
+            1
+        }
+        Mode::Normal => {
+            if let Some(label) = &state.busy {
+                let mark = SPINNER[state.tick % SPINNER.len()];
+                canvas.put(1, last, room, &format!("{mark} {label}"), Style::DIM);
+                return 1;
+            }
+            if let Some(toast) = state.toast.as_ref().filter(|toast| !toast.expired()) {
+                return toast_lines(canvas, &toast.text, toast.error);
+            }
+            let hint = if !state.filter.is_empty() {
+                format!("/{}   esc clears", state.filter)
+            } else if state.snapshot.coordinators.is_empty() {
+                "n new   ? keys   q quit".to_owned()
+            } else if width >= 32 {
+                "n new  ↵ show  x close  ? keys".to_owned()
+            } else {
+                "n new  ↵ show  ? keys".to_owned()
+            };
+            canvas.put(1, last, room, &hint, Style::DIM);
+            1
+        }
+    }
+}
+
+/// A message, wrapped over up to three rows so an error is readable in a narrow pane.
+fn toast_lines(canvas: &mut Canvas, text: &str, error: bool) -> u16 {
+    let (width, height) = (canvas.width, canvas.height);
+    let room = usize::from(width - 2);
+    let (prefix, style) = if error {
+        ("▲ ", Style::fg(Color::RED))
+    } else {
+        ("", Style::PLAIN)
+    };
+    let rows = wrap(&format!("{prefix}{text}"), room, if error { 3 } else { 1 });
+    let shown = rows.len().max(1) as u16;
+    for (index, row) in rows.iter().enumerate() {
+        canvas.put(1, height - shown + index as u16, width - 2, row, style);
+    }
+    shown
+}
+
+fn new_form(form: &NewForm, canvas: &mut Canvas) -> u16 {
+    let (width, height) = (canvas.width, canvas.height);
+    let room = width - 2;
+    let top = height - 4;
+    canvas.put(1, top, room, "new coordinator", Style::BOLD);
+    let dir = if form.editing_dir {
+        format!("{}█", truncate_start(&form.dir, usize::from(room) - 1))
+    } else {
+        truncate_start(&shorten_home(&form.dir), usize::from(room))
+    };
+    canvas.put(1, top + 1, room, &dir, Style::PLAIN);
+    // The selected agent is always drawn; the rest fill the row around it.
+    let mut x = 1;
+    let selected = form.agent % Agent::ALL.len();
+    let first = if agents_width(0) <= usize::from(room) {
+        0
+    } else {
+        selected
+    };
+    for (index, agent) in Agent::ALL.iter().enumerate().skip(first) {
+        let name = agent.name();
+        if x + text_width(name) as u16 > width - 1 {
+            break;
+        }
+        let style = if index == selected {
+            Style::BOLD.reverse()
+        } else {
+            Style::DIM
+        };
+        x += canvas.put(x, top + 2, width - 1 - x, name, style) + 1;
+    }
+    let hint = if form.editing_dir {
+        "↵ use it   esc cancel"
+    } else if width >= 32 {
+        "↵ start  ←→ agent  e dir  esc"
+    } else {
+        "↵ start  ←→  e dir  esc"
+    };
+    canvas.put(1, top + 3, room, hint, Style::DIM);
+    4
+}
+
+fn agents_width(from: usize) -> usize {
+    Agent::ALL
+        .iter()
+        .skip(from)
+        .map(|agent| text_width(agent.name()) + 1)
+        .sum()
+}
+
+fn shorten_home(path: &str) -> String {
+    match crate::runtime_env::home() {
+        Ok(home) => {
+            let home = home.to_string_lossy().into_owned();
+            match path.strip_prefix(&home) {
+                Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
+                _ => path.to_owned(),
+            }
+        }
+        Err(_) => path.to_owned(),
+    }
+}

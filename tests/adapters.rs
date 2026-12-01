@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use graveyard::capture::{agy_selection, registry_session, replay_options};
+use graveyard::capture::{agy_selection, find_agent, registry_session, replay_options};
 use graveyard::native::{Process, parse_argv};
 use graveyard::sessions::Agent;
 use serde_json::json;
+use std::collections::HashMap;
 use uuid::Uuid;
 fn owner() -> Process {
     Process {
@@ -74,9 +75,15 @@ fn agy_does_not_parse_a_user_message_as_a_selection() {
         agy_selection(&format!("message: Streaming conversation {id}")).unwrap(),
         None
     );
-    assert!(
-        agy_selection("I1031 12:00:00.000000 123 file.go:1] Streaming conversation invalid")
-            .is_err()
+    // A line that names no valid conversation is skipped. It must not stop the
+    // reader, or one bad entry would hide every later selection in that log.
+    let a = Uuid::from_u128(7);
+    assert_eq!(
+        agy_selection(&format!(
+            "I1031 12:00:00.000000 123 file.go:1] Streaming conversation invalid\nI1031 12:00:01.000000 123 file.go:1] Streaming conversation {a}\n"
+        ))
+        .unwrap(),
+        Some(a)
     );
 }
 #[test]
@@ -141,7 +148,7 @@ fn parser_fuzz_inputs_do_not_panic() {
         }
         let _ = parse_argv(&input);
         let text = String::from_utf8_lossy(&input);
-        let _ = graveyard::macos::parse_inventory(&text);
+        let _ = graveyard::terminal::parse_inventory(&text);
         let _ = agy_selection(&text);
     }
 }
@@ -218,4 +225,77 @@ fn agent_option_policies_keep_boolean_sandbox_and_codex_profile() {
         graveyard::agents::validate_options(Agent::Codex, &["execute this prompt".into()]).is_err()
     );
     assert!(graveyard::agents::validate_options(Agent::Claude, &["--print".into()]).is_err());
+}
+
+fn process(pid: u32, parent: u32, name: &str, argv: &[&str]) -> Process {
+    Process {
+        pid,
+        parent,
+        started_us: u64::from(pid) * 1_000_000,
+        name: name.into(),
+        executable: format!("/bin/{name}").into(),
+        argv: argv.iter().map(|arg| (*arg).to_owned()).collect(),
+    }
+}
+
+/// A fake process table: `sh -c` (10) runs a login shell (11) that runs the agent.
+fn table(agent: Process, extra: Vec<Process>) -> (HashMap<u32, Vec<u32>>, HashMap<u32, Process>) {
+    let mut processes = vec![
+        process(10, 1, "sh", &[]),
+        process(11, 10, "zsh", &[]),
+        agent,
+    ];
+    processes.extend(extra);
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for item in &processes {
+        children.entry(item.parent).or_default().push(item.pid);
+    }
+    let by_pid = processes.into_iter().map(|item| (item.pid, item)).collect();
+    (children, by_pid)
+}
+
+fn find(children: &HashMap<u32, Vec<u32>>, by_pid: &HashMap<u32, Process>) -> Option<(Agent, u32)> {
+    find_agent(10, children, |pid| {
+        by_pid
+            .get(&pid)
+            .cloned()
+            .ok_or_else(|| graveyard::invalid("gone"))
+    })
+    .map(|(agent, process)| (agent, process.pid))
+}
+
+#[test]
+fn the_session_agent_is_found_under_its_shells() {
+    let (children, by_pid) = table(process(12, 11, "claude", &["claude"]), Vec::new());
+    assert_eq!(find(&children, &by_pid), Some((Agent::Claude, 12)));
+}
+
+#[test]
+fn an_agents_own_helpers_are_never_mistaken_for_the_agent() {
+    // The coordinator runs a one-shot copy of itself and an MCP server below it.
+    let (children, by_pid) = table(
+        process(12, 11, "claude", &["claude"]),
+        vec![
+            process(13, 12, "claude", &["claude", "-p", "summarize"]),
+            process(14, 12, "node", &["node", "/opt/mcp/server.js"]),
+        ],
+    );
+    assert_eq!(find(&children, &by_pid), Some((Agent::Claude, 12)));
+}
+
+#[test]
+fn a_one_shot_run_or_two_agents_at_one_depth_name_no_session() {
+    let (children, by_pid) = table(
+        process(12, 11, "codex", &["codex", "exec", "ls"]),
+        Vec::new(),
+    );
+    assert_eq!(find(&children, &by_pid), None);
+    let (children, by_pid) = table(
+        process(12, 11, "claude", &["claude"]),
+        vec![process(15, 11, "grok", &["grok"])],
+    );
+    assert_eq!(find(&children, &by_pid), None);
+    // A session whose agent exited holds only shells.
+    let (children, by_pid) = table(process(12, 11, "vim", &["vim"]), Vec::new());
+    assert_eq!(find(&children, &by_pid), None);
 }

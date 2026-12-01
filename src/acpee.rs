@@ -1,22 +1,27 @@
 //! Adapter for the external `acpee` supervisor.
 //!
-//! Graveyard does not link the supervisor crate. One coordinator owns one state
-//! directory and one daemon. This module locates the binary, reads its status
-//! JSON, and stops a daemon only after the process command line matches.
+//! Graveyard does not link the supervisor crate and never speaks to its daemon
+//! over the network. One coordinator owns one state directory and one daemon.
+//! This module finds a compatible binary, reads `acpee status`, and stops a
+//! daemon only after the running process is confirmed to be that daemon.
 
-use crate::{Result, invalid};
+use crate::{Result, files, invalid, native, process};
 use serde_json::Value;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
-use uuid::Uuid;
 
 /// Oldest `acpee` release whose stdio and status CLI this app drives.
 const MIN_VERSION: (u64, u64, u64) = (0, 1, 1);
+const FORMULA: &str = "cristipufu/tap/acpee";
 const STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
-const BREW_TIMEOUT: Duration = Duration::from_secs(180);
+/// Homebrew builds acpee from source on some Macs, which takes minutes.
+const BREW_TIMEOUT: Duration = Duration::from_secs(900);
 const PREVIEW_CHARS: usize = 180;
+
+static RESOLVED: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Subagent {
@@ -32,27 +37,14 @@ pub struct Subagent {
     pub waiting: bool,
 }
 
-impl Subagent {
-    /// Sidebar text. The renderer adds the tree glyph.
-    pub fn summary(&self) -> String {
-        let mut line = format!("{} · {} · {}", self.profile_id, self.role, self.status);
-        if let Some(tool) = &self.current_tool {
-            line.push_str(" · ");
-            line.push_str(tool);
-        }
-        if self.waiting {
-            line.push_str(" · waiting");
-        }
-        line
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Endpoint {
     pub command: String,
     pub args: Vec<String>,
 }
 
+/// True for `acpee <version>` at or above the minimum. A leading `v` and a
+/// pre-release or build suffix are accepted.
 pub fn accepted_version(text: &str) -> bool {
     parsed_version(text).is_some_and(|version| version >= MIN_VERSION)
 }
@@ -62,8 +54,9 @@ fn parsed_version(text: &str) -> Option<(u64, u64, u64)> {
     if tokens.next() != Some("acpee") {
         return None;
     }
-    let rest = tokens.next()?;
-    let mut parts = rest.split('.');
+    let version = tokens.next()?.trim_start_matches('v');
+    let core = version.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
     let patch = parts.next()?.parse().ok()?;
@@ -73,78 +66,73 @@ fn parsed_version(text: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-/// Finds an installed binary. A missing install returns the name `acpee`.
-pub fn locate() -> PathBuf {
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let candidate = dir.join("acpee");
-            if is_executable(&candidate) {
-                return candidate;
-            }
+fn candidates() -> Vec<PathBuf> {
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let path_entries = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .unwrap_or_default();
+    for candidate in path_entries
+        .into_iter()
+        .filter(|entry| entry.is_absolute())
+        .map(|entry| entry.join("acpee"))
+        .chain([
+            PathBuf::from("/opt/homebrew/bin/acpee"),
+            PathBuf::from("/usr/local/bin/acpee"),
+        ])
+    {
+        if files::is_executable(&candidate) && !seen.contains(&candidate) {
+            seen.push(candidate);
         }
     }
-    for candidate in ["/opt/homebrew/bin/acpee", "/usr/local/bin/acpee"] {
-        let path = PathBuf::from(candidate);
-        if is_executable(&path) {
-            return path;
-        }
-    }
-    PathBuf::from("acpee")
+    seen
 }
 
-fn version_text(binary: &Path) -> Result<String> {
-    let program = binary
+fn compatible(binary: &Path) -> bool {
+    binary
         .to_str()
-        .ok_or_else(|| invalid("acpee path is not valid UTF-8"))?;
-    crate::process::output(program, &["--version"], STATUS_TIMEOUT)
+        .and_then(|program| process::output(program, &["--version"], STATUS_TIMEOUT).ok())
+        .is_some_and(|text| accepted_version(&text))
 }
 
-fn compatible_binary() -> Option<PathBuf> {
-    let mut seen = Vec::new();
-    let mut push = |path: PathBuf| {
-        if is_executable(&path) && !seen.iter().any(|item: &PathBuf| item == &path) {
-            seen.push(path);
-        }
-    };
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            push(dir.join("acpee"));
-        }
+/// The compatible `acpee` every caller uses: launch wiring, status, and resume.
+/// The answer is remembered while the file stays executable.
+pub fn find() -> Option<PathBuf> {
+    if let Ok(resolved) = RESOLVED.lock()
+        && let Some(path) = resolved.as_ref()
+        && files::is_executable(path)
+    {
+        return Some(path.clone());
     }
-    push(PathBuf::from("/opt/homebrew/bin/acpee"));
-    push(PathBuf::from("/usr/local/bin/acpee"));
-    seen.into_iter()
-        .find(|path| version_text(path).is_ok_and(|text| accepted_version(&text)))
+    let found = candidates().into_iter().find(|path| compatible(path));
+    if let Ok(mut resolved) = RESOLVED.lock() {
+        resolved.clone_from(&found);
+    }
+    found
+}
+
+/// True when some `acpee` is installed but none is new enough.
+pub fn outdated() -> bool {
+    find().is_none() && !candidates().is_empty()
 }
 
 fn brew_program() -> Option<PathBuf> {
-    for candidate in ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"] {
-        let path = PathBuf::from(candidate);
-        if is_executable(&path) {
-            return Some(path);
-        }
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let path = dir.join("brew");
-            if is_executable(&path) {
-                return Some(path);
-            }
-        }
-    }
-    None
+    ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| files::is_executable(path))
+        .or_else(|| files::find_program("brew"))
 }
 
-fn run_brew(args: &[&str]) -> Result<()> {
+fn run_brew(action: &str) -> Result<()> {
     let brew = brew_program().ok_or_else(|| {
-        invalid("acpee is missing and Homebrew is not installed. Install Homebrew, then retry.")
+        invalid("acpee is missing and Homebrew is not installed. Install acpee 0.1.1 or newer, then retry.")
     })?;
     let program = brew
         .to_str()
         .ok_or_else(|| invalid("Homebrew path is not valid UTF-8"))?;
-    crate::process::output_with(
+    process::output_group(
         program,
-        args,
+        &[action, FORMULA],
         &[
             ("HOMEBREW_NO_AUTO_UPDATE", "1"),
             ("HOMEBREW_NO_ENV_HINTS", "1"),
@@ -155,41 +143,24 @@ fn run_brew(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Uses an installed acpee at least 0.1.1. Installs it when missing, and upgrades
-/// an older install. A compatible binary is left as it is.
-pub fn ensure() -> Result<PathBuf> {
-    if let Some(path) = compatible_binary() {
+/// Installs acpee with Homebrew, or upgrades a copy that is too old. This can
+/// take minutes, so callers run it off the interface thread and say so.
+pub fn install() -> Result<PathBuf> {
+    if let Some(path) = find() {
         return Ok(path);
     }
-    let present = is_executable(&locate());
-    if present {
-        if run_brew(&["upgrade", "cristipufu/tap/acpee"]).is_err() {
-            run_brew(&["install", "cristipufu/tap/acpee"])?;
-        }
-    } else {
-        run_brew(&["install", "cristipufu/tap/acpee"])?;
-    }
-    compatible_binary().ok_or_else(|| {
-        invalid(
-            "acpee 0.1.1 or newer is required. `brew install cristipufu/tap/acpee` did not provide one.",
-        )
-    })
-}
-
-pub fn coordinator_path(state_dir: &Path, key: &str) -> Result<PathBuf> {
-    let id = Uuid::parse_str(key.trim()).map_err(|_| invalid("coordinator key must be a UUID"))?;
-    Ok(state_dir.join("coordinators").join(id.to_string()))
-}
-
-pub fn ensure_coordinator_dir(state_dir: &Path, key: &str) -> Result<PathBuf> {
-    let dir = coordinator_path(state_dir, key)?;
-    make_private_dir(&dir)?;
-    #[cfg(unix)]
+    if outdated()
+        && run_brew("upgrade").is_ok()
+        && let Some(path) = find()
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        return Ok(path);
     }
-    Ok(dir)
+    run_brew("install")?;
+    find().ok_or_else(|| {
+        invalid(format!(
+            "acpee 0.1.1 or newer is required. `brew install {FORMULA}` did not provide one."
+        ))
+    })
 }
 
 pub fn endpoint(binary: &Path, coordinator_dir: &Path) -> Endpoint {
@@ -214,9 +185,10 @@ pub fn mcp_servers_json(endpoint: &Endpoint) -> Result<String> {
     }))?)
 }
 
+/// Writes a file only this account can read, without following a symlink.
 pub fn write_private(path: &Path, body: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
-        make_private_dir(parent)?;
+        files::private_dir(parent)?;
     }
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -236,33 +208,35 @@ pub fn write_private(path: &Path, body: &str) -> Result<()> {
     Ok(())
 }
 
-/// Reads each coordinator that already has a state directory. A missing binary
-/// or a stopped daemon yields no rows and does not start a daemon.
+/// The subagents of each coordinator whose daemon has started. A coordinator
+/// without a daemon record has no subagents, so `acpee` is not run for it.
 pub fn load_workers(state_dir: &Path, coordinator_keys: &[String]) -> Vec<Subagent> {
-    let binary = locate();
-    if !is_executable(&binary) {
+    let dirs: Vec<(&String, PathBuf)> = coordinator_keys
+        .iter()
+        .filter_map(|key| {
+            let dir = crate::runtime::coordinator_dir(state_dir, key).ok()?;
+            dir.join("daemon.json").is_file().then_some((key, dir))
+        })
+        .collect();
+    if dirs.is_empty() {
         return Vec::new();
     }
+    let Some(binary) = find() else {
+        return Vec::new();
+    };
     let Some(program) = binary.to_str() else {
         return Vec::new();
     };
     let mut workers = Vec::new();
-    for key in coordinator_keys {
-        let Ok(dir) = coordinator_path(state_dir, key) else {
-            continue;
-        };
-        if !dir.is_dir() {
-            continue;
-        }
+    for (key, dir) in dirs {
         let dir_text = dir.to_string_lossy();
-        let Ok(body) = crate::process::output(
+        if let Ok(body) = process::output(
             program,
             &["--state-dir", dir_text.as_ref(), "status"],
             STATUS_TIMEOUT,
-        ) else {
-            continue;
-        };
-        workers.extend(parse_status(&body, key));
+        ) {
+            workers.extend(parse_status(&body, key));
+        }
     }
     workers
 }
@@ -283,17 +257,12 @@ pub fn parse_status(body: &str, coordinator_key: &str) -> Vec<Subagent> {
         .collect()
 }
 
-/// Signals the recorded daemon when its command line is `acpee` for this
-/// coordinator directory. A missing directory is not an error. A mismatched
-/// process is left running and reported.
-pub fn stop_coordinator(state_dir: &Path, key: &str) -> Result<()> {
-    let Ok(dir) = coordinator_path(state_dir, key) else {
-        return Ok(());
-    };
-    if !dir.is_dir() {
-        return Ok(());
-    }
-    let info = dir.join("daemon.json");
+/// Asks a coordinator's daemon to stop. The recorded pid is signalled only while
+/// it is an `acpee` process whose arguments name this coordinator's directory.
+/// A missing directory or daemon is not an error. A mismatch is reported and the
+/// process is left running.
+pub fn stop_daemon(coordinator_dir: &Path) -> Result<()> {
+    let info = coordinator_dir.join("daemon.json");
     let Ok(meta) = fs::symlink_metadata(&info) else {
         return Ok(());
     };
@@ -302,33 +271,36 @@ pub fn stop_coordinator(state_dir: &Path, key: &str) -> Result<()> {
             "daemon.json is not a small regular file, so the daemon was left running",
         ));
     }
-    let body = fs::read_to_string(&info)?;
-    let value: Value = serde_json::from_str(&body)?;
-    let Some(pid) = value.get("pid").and_then(Value::as_u64) else {
-        return Err(invalid(
-            "daemon.json has no pid, so the daemon was left running",
-        ));
-    };
-    if pid == 0 || pid > u64::from(u32::MAX) || pid == u64::from(std::process::id()) {
-        return Err(invalid(
-            "daemon.json names an unsafe pid, so the daemon was left running",
-        ));
-    }
-    let pid = pid as u32;
-    let Some(cmdline) = running_command(pid)? else {
+    let value: Value = serde_json::from_slice(&files::read(&info, 65_536)?)?;
+    let pid = value
+        .get("pid")
+        .and_then(Value::as_u64)
+        .filter(|pid| *pid > 1 && *pid <= i32::MAX as u64 && *pid != u64::from(std::process::id()))
+        .ok_or_else(|| invalid("daemon.json names no usable pid, so the daemon was left running"))?
+        as u32;
+    let Ok(daemon) = native::process(pid) else {
+        // The daemon already exited.
         return Ok(());
     };
-    if !command_is_coordinator_daemon(&cmdline, &dir) {
+    if !is_coordinator_daemon(&daemon.name, &daemon.argv, coordinator_dir) {
         return Err(invalid(format!(
             "pid {pid} is not the acpee daemon for this coordinator, so it was left running"
         )));
     }
-    signal_term(pid)
+    #[cfg(unix)]
+    native::signal(&daemon.key(), libc::SIGTERM);
+    Ok(())
 }
 
-pub fn command_is_coordinator_daemon(cmdline: &str, coordinator_dir: &Path) -> bool {
+/// True for an `acpee` process whose arguments name this coordinator's directory.
+pub fn is_coordinator_daemon(name: &str, argv: &[String], coordinator_dir: &Path) -> bool {
     let dir = coordinator_dir.to_string_lossy();
-    cmdline.contains("acpee") && cmdline.contains(dir.as_ref())
+    let program = argv
+        .first()
+        .and_then(|arg| Path::new(arg).file_name())
+        .and_then(|file| file.to_str());
+    (name == "acpee" || program == Some("acpee"))
+        && argv.iter().skip(1).any(|arg| arg.contains(dir.as_ref()))
 }
 
 fn subagent_from_card(card: &Value, coordinator_key: &str) -> Option<Subagent> {
@@ -345,31 +317,22 @@ fn subagent_from_card(card: &Value, coordinator_key: &str) -> Option<Subagent> {
     let last_line = text_field(activity, "last_assistant_line")
         .or_else(|| text_field(activity, "last_thought"))
         .map(|line| truncate_chars(&line, PREVIEW_CHARS));
+    let field = |name: &str, fallback: &str| {
+        agent
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .unwrap_or(fallback)
+            .to_owned()
+    };
     Some(Subagent {
         id,
         coordinator_key: coordinator_key.to_owned(),
-        name: agent
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|name| !name.is_empty())
-            .unwrap_or("subagent")
-            .to_owned(),
-        profile_id: agent
-            .get("profile_id")
-            .and_then(Value::as_str)
-            .unwrap_or("agent")
-            .to_owned(),
-        role: agent
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or("worker")
-            .to_owned(),
+        name: field("name", "subagent"),
+        profile_id: field("profile_id", "agent"),
+        role: field("role", "worker"),
         status: status.to_owned(),
-        cwd: agent
-            .get("cwd")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
+        cwd: field("cwd", ""),
         current_tool: text_field(activity, "current_tool_title")
             .map(|tool| truncate_chars(&tool, 80)),
         last_line,
@@ -394,70 +357,4 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
-}
-
-fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-fn make_private_dir(path: &Path) -> Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)?;
-    Ok(())
-}
-
-fn running_command(pid: u32) -> Result<Option<String>> {
-    let pid_text = pid.to_string();
-    match crate::process::output(
-        "ps",
-        &["-p", &pid_text, "-o", "command="],
-        Duration::from_millis(1000),
-    ) {
-        Ok(text) => {
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(trimmed.to_owned()))
-            }
-        }
-        Err(error) if error.to_string().contains("exit status: 1") => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg(unix)]
-fn signal_term(pid: u32) -> Result<()> {
-    // SAFETY: pid was checked against the coordinator command line and is not this process.
-    let result = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error().into())
-    }
-}
-
-#[cfg(not(unix))]
-fn signal_term(_pid: u32) -> Result<()> {
-    Err(invalid("stopping an acpee daemon requires a Unix platform"))
 }

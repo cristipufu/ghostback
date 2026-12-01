@@ -1,8 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use graveyard::acpee::{
-    accepted_version, command_is_coordinator_daemon, parse_status, stop_coordinator,
-};
+use graveyard::acpee::{accepted_version, is_coordinator_daemon, parse_status};
 
 const NESTED: &str = r#"{"timed_out":false,"seq":1,"agents":[
   {"agent":{"id":"agt_1","name":"builder","profile_id":"codex","role":"builder","status":"running_turn","cwd":"/tmp/r"},
@@ -23,41 +21,90 @@ fn status_json_becomes_sidebar_workers() {
     assert_eq!(workers[0].last_line.as_deref(), Some("editing auth"));
     assert_eq!(workers[0].current_tool.as_deref(), Some("Edit"));
     assert!(!workers[0].waiting);
-    assert_eq!(
-        workers[0].summary(),
-        "codex · builder · running_turn · Edit"
-    );
     assert!(workers[1].waiting);
-    assert!(workers[1].summary().ends_with(" · waiting"));
+    assert_eq!(workers[1].name, "reviewer");
     assert!(parse_status(r#"{"daemon":"stopped"}"#, "k").is_empty());
+    assert!(parse_status("not json", "k").is_empty());
 }
 
 #[test]
 fn version_line_accepts_the_compatible_range() {
     assert!(accepted_version("acpee 0.1.1\n"));
     assert!(accepted_version("acpee 0.2.0"));
+    assert!(accepted_version("acpee v0.1.2"));
+    assert!(accepted_version("acpee 0.2.0-rc.1"));
+    assert!(accepted_version("acpee 0.1.1+build.7"));
     assert!(!accepted_version("acpee 0.1.0"));
     assert!(!accepted_version("0.1.1"));
     assert!(!accepted_version("acpee"));
+    assert!(!accepted_version("acpee 0.1"));
 }
 
 #[test]
-fn stop_refuses_this_process_and_a_mismatched_command() {
+fn only_this_coordinators_acpee_process_counts_as_its_daemon() {
+    let dir = std::path::Path::new("/state/coordinators/0195f2b0-7c10-7000-8000-0000000000aa");
+    let argv = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    assert!(is_coordinator_daemon(
+        "acpee",
+        &argv(&["acpee", "--state-dir", &dir.to_string_lossy(), "daemon"]),
+        dir
+    ));
+    // The coordinator's own agent names the directory too, but it is not acpee.
+    assert!(!is_coordinator_daemon(
+        "claude",
+        &argv(&[
+            "claude",
+            "--mcp-config",
+            &dir.join("mcp.json").to_string_lossy()
+        ]),
+        dir
+    ));
+    // Another coordinator's daemon.
+    assert!(!is_coordinator_daemon(
+        "acpee",
+        &argv(&[
+            "acpee",
+            "--state-dir",
+            "/state/coordinators/other",
+            "daemon"
+        ]),
+        dir
+    ));
+    assert!(!is_coordinator_daemon(
+        "cargo",
+        &argv(&["cargo", "test"]),
+        dir
+    ));
+}
+
+// Reads live processes, which has a macOS implementation only.
+#[cfg(target_os = "macos")]
+#[test]
+fn stop_refuses_a_pid_that_is_not_the_daemon_and_keeps_the_record() {
+    use graveyard::acpee::stop_daemon;
+    use graveyard::runtime::coordinator_dir;
     let root = tempfile::tempdir().unwrap();
     let key = "0195f2b0-7c10-7000-8000-0000000000aa";
-    let dir = graveyard::acpee::ensure_coordinator_dir(root.path(), key).unwrap();
+    let dir = coordinator_dir(root.path(), key).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    // No daemon record: nothing to stop.
+    assert!(stop_daemon(&dir).is_ok());
+    // This test process is never signalled.
     std::fs::write(
         dir.join("daemon.json"),
         serde_json::json!({ "pid": std::process::id() }).to_string(),
     )
     .unwrap();
-    let err = stop_coordinator(root.path(), key).unwrap_err();
-    assert!(err.to_string().contains("unsafe pid"));
+    let error = stop_daemon(&dir).unwrap_err();
+    assert!(error.to_string().contains("left running"));
+    // A live process that is not acpee is left alone and reported.
+    std::fs::write(
+        dir.join("daemon.json"),
+        serde_json::json!({ "pid": std::os::unix::process::parent_id() }).to_string(),
+    )
+    .unwrap();
+    let error = stop_daemon(&dir).unwrap_err();
+    assert!(error.to_string().contains("not the acpee daemon"));
     assert!(dir.join("daemon.json").is_file());
-    assert!(!command_is_coordinator_daemon("cargo test", &dir));
-    assert!(command_is_coordinator_daemon(
-        &format!("acpee --state-dir {} daemon run", dir.display()),
-        &dir
-    ));
-    assert!(stop_coordinator(root.path(), "not-a-coordinator").is_ok());
+    assert!(coordinator_dir(root.path(), "../escape").is_err());
 }

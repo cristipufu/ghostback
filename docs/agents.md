@@ -1,49 +1,71 @@
 # Agent compatibility
 
-Graveyard restores conversations in native Ghostty 1.4+ terminals on macOS with
-zsh or bash. Agent authentication and conversation storage remain with each CLI.
+A coordinator is a normal interactive session of one of these agents. Sign-in
+and conversation storage stay with each CLI.
 
-| Agent | Capture | Exact recovery target |
-| --- | --- | --- |
-| Claude Code | Lifecycle hooks and process registry | `claude --resume <uuid>` |
-| Codex | Dedicated interactive server and lifecycle hooks | `codex resume <uuid>` |
-| Antigravity (`agy`) | Lifecycle hooks and process-owned log | `agy --conversation <uuid>` |
-| Grok Build | Registry with PID and process birth time | `grok --resume <uuid>` |
-| OpenCode | TUI plugin reading its selected session route | `opencode --session <id>` |
+| Agent | How its conversation is captured | Resumed with | Reports waiting |
+| --- | --- | --- | --- |
+| Claude Code | Lifecycle hooks and its process registry | `claude --resume <uuid>` | Yes |
+| Codex | Lifecycle hooks, under its own server | `codex resume <uuid>` | No |
+| agy | Lifecycle hooks and its process-owned log | `agy --conversation <uuid>` | No |
+| Grok | Its registry, by pid and process birth time | `grok --resume <uuid>` | No |
+| OpenCode | A TUI plugin that reads the selected session | `opencode --session <id>` | No |
+
+"Reports waiting" means the agent's hooks mark both the start and the end of a
+turn. Graveyard installs `SessionStart`, `UserPromptSubmit`, `Stop`,
+`Notification` and `PostToolUse` hooks for Claude Code. A finished tool is how
+it knows a permission you granted is behind the agent. For the other agents it
+knows a turn began at most, so it shows a running tool or nothing, and never
+shows them as waiting.
+
+Only the coordinator's own agent process is listened to. A one-shot run
+(`claude -p`), or an agent started inside the coordinator, fires the same hooks
+under the same session; those are ignored, so they cannot replace the saved
+conversation or make the coordinator look idle.
+
+## What a coordinator is started with
+
+The acpee MCP is passed to that one session. Nothing in your global agent
+configuration is edited to start a coordinator.
+
+| Agent | How the session gets acpee |
+| --- | --- |
+| Claude Code | `--mcp-config` with a per-coordinator file, `--allowedTools mcp__acpee__*` |
+| Codex | `-c mcp_servers.acpee.*` overrides, and `--no-daemon` |
+| agy | `--add-dir` with a per-coordinator workspace that holds the plugin |
+| OpenCode | `OPENCODE_CONFIG_CONTENT` for that process |
+| Grok | A private `GROK_HOME` built from your config, with your sign-in linked in |
+
+Codex runs with `--no-daemon` so its hooks run under the session that owns the
+conversation. A Codex you start yourself inside a coordinator's leftover shell
+uses the shared server and may not be captured.
+
+Grok reads MCP servers from its home, so each Grok coordinator gets a private
+one. It is rebuilt from `~/.grok/config.toml` whenever the coordinator starts or
+resumes. A `[mcp_servers.acpee]` table of your own in that file takes
+precedence over the coordinator's.
+
+## What is replayed on resume
+
+A resume passes the coordinator's wiring again, then the launch options that
+are safe to repeat: model, effort, agent, permission mode, added directories,
+and each agent's sandbox and approval flags. Prompts, one-shot commands,
+earlier resume targets and system prompts are never replayed.
 
 ## OpenCode
 
-The integration is verified with `opencode-ai` **1.19.5** and its TUI plugin API.
-Setup adds one local file-URL plugin entry to `~/.config/opencode/tui.json`, or
-`tui.jsonc` when present. It respects `XDG_CONFIG_HOME` and an absolute
-`OPENCODE_CONFIG_DIR`. Existing comments, settings, and plugins survive setup
-and uninstall. The bridge itself is owned under Graveyard's state directory.
-Restart OpenCode after setup.
+The integration follows the TUI plugin API of `opencode-ai` 1.19.5. Setup adds
+one local plugin entry to `tui.json`, or `tui.jsonc` when present, and keeps
+your comments, settings and other plugins. Restart OpenCode after setup.
 
-The plugin reads the selected session from the TUI route and uses that session's
-own directory. Activity in another session on the backend cannot select it.
-The home screen clears the recoverable selection. Loading states and unrelated
-plugin routes do not manufacture a conversation ID.
+The plugin reports the session selected in the TUI. The home screen clears the
+selection. It does nothing in a session Graveyard did not launch, and it backs
+off after a failed report instead of retrying every second.
 
-This release supports the normal **local interactive TUI**. Remote `attach`,
-headless `run`/`serve`/ACP, the `--mini` interface, `--pure`, and disabled TUI
-plugins are outside this integration. Remote server addresses or passwords are
-not stored. An existing project can disable a global plugin; check `graveyard
-status` after launching with custom configuration.
+Only the local interactive TUI is supported. `attach`, `run`, `serve`, `acp`,
+`--mini`, `--pure`, and sessions with plugins disabled are not coordinators.
 
-Supported options include model, agent, and `--auto`. Resume/continue/fork
-selectors are replaced by the captured session's exact ID. Prompt arguments
-are never replayed.
+## Upgrading
 
-The adapter follows the versioned [TUI plugin API](https://github.com/anomalyco/opencode/blob/v1.19.5/packages/plugin/src/tui.ts)
-and [TUI config loader](https://github.com/anomalyco/opencode/blob/v1.19.5/packages/opencode/src/config/tui.ts).
-
-## Upgrading an existing installation
-
-Rebuild the release binary, then run `graveyard setup`.
-
-Open a new Ghostty shell and restart OpenCode, then check `graveyard status`.
-OpenCode needs its bridge loaded before it can be captured. Setup is
-idempotent and refuses to overwrite modified or unowned bridge files. Schema v3
-keeps previous conversations; older Graveyard binaries refuse the newer schema
-rather than modifying it.
+After upgrading, run `graveyard` once; it refreshes its hooks and watcher.
+Restart OpenCode to load an updated plugin. Running agents keep running.

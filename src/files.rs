@@ -1,5 +1,5 @@
-//! Bounded reads and atomic, private configuration writes.
-use crate::{Result, invalid};
+//! Bounded reads, atomic private configuration writes, and cheap cache writes.
+use crate::{FaultKind, Result, fault, invalid};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -15,12 +15,9 @@ impl Lock {
     #[cfg(unix)]
     pub fn acquire(path: &Path) -> Result<Self> {
         use std::os::fd::AsRawFd;
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
         let parent = path.parent().ok_or_else(|| invalid("lock has no parent"))?;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
+        private_dir(parent)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -31,7 +28,14 @@ impl Lock {
             .open(path)?;
         // SAFETY: valid owned descriptor; nonblocking advisory lock, released on close.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                return Err(fault(
+                    FaultKind::Busy,
+                    format!("{} is held by another Graveyard process", path.display()),
+                ));
+            }
+            return Err(error.into());
         }
         Ok(Self { _file: file })
     }
@@ -52,6 +56,48 @@ impl Drop for Lock {
     }
 }
 
+/// Creates `path` and its parents, private to this account.
+pub fn private_dir(path: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    Ok(())
+}
+
+/// True for a regular file this account may execute.
+pub fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// The first executable named `name` in an absolute PATH entry.
+pub fn find_program(name: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .filter(|entry| entry.is_absolute())
+            .map(|entry| entry.join(name))
+            .find(|candidate| is_executable(candidate))
+    })
+}
+
 pub fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
@@ -65,6 +111,64 @@ pub fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
         )));
     }
     Ok(bytes)
+}
+
+/// Replaces a derivable cache file. Readers never see a partial file.
+///
+/// Unlike [`atomic_write`] this does not flush to the device: the content can be
+/// rebuilt, and a watcher rewriting it every pass must not force disk flushes.
+/// Returns `false` when the file already held exactly these bytes.
+pub fn write_cache(path: &Path, bytes: &[u8]) -> Result<bool> {
+    if fs::read(path).is_ok_and(|current| current == bytes) {
+        return Ok(false);
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("file has no parent directory"))?;
+    private_dir(parent)?;
+    let temporary = parent.join(format!(
+        ".graveyard-{}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options
+        .open(&temporary)
+        .and_then(|mut file| file.write_all(bytes))
+        .and_then(|()| fs::rename(&temporary, path));
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    Ok(true)
+}
+
+/// Removes temporary files a killed writer left behind in `folder`.
+pub fn sweep_temporaries(folder: &Path, older_than: std::time::Duration) {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(".graveyard-") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= older_than);
+        if stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {

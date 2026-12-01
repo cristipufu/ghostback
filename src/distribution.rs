@@ -1,5 +1,5 @@
 //! Executable ownership and stable Homebrew paths, independent of shell config.
-use crate::{Result, app, invalid};
+use crate::{Result, files, invalid};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -52,7 +52,7 @@ fn homebrew_stable(actual: &Path, name: &str) -> Result<Option<PathBuf>> {
         .and_then(Path::parent)
         .ok_or_else(|| invalid("invalid Homebrew prefix"))?;
     let path = prefix.join(format!("opt/{name}/bin/{name}"));
-    if path.canonicalize().ok().as_deref() != Some(actual) || !app::is_executable(&path) {
+    if path.canonicalize().ok().as_deref() != Some(actual) || !files::is_executable(&path) {
         return Err(invalid(format!(
             "Homebrew's stable {name} link is missing or points to another version. Run brew link {name}, then retry setup."
         )));

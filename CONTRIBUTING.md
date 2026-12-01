@@ -1,8 +1,9 @@
 # Contributing to Graveyard
 
-The product is deliberately small: exact session recovery in stock Ghostty.
-Changes should make that workflow more reliable without adding a terminal UI,
-cloud service, or large runtime.
+The product is deliberately small: a sidebar for the coding agents you
+coordinate, sessions that outlive their panes, and exact resume. A change
+should make one of those more reliable or more legible. A new button, flag,
+alias or setting needs a reason.
 
 ## Local checks
 
@@ -14,26 +15,43 @@ node --test tests/bridges.mjs
 sh scripts/package.sh
 ```
 
-Node is used only for bridge development tests and by agents that already ship
-a JavaScript runtime; the Graveyard executable has no runtime dependency.
+Node is used only for the OpenCode bridge tests. The Graveyard executable has
+no runtime dependency. Keep `Cargo.lock` current. CI rejects a release
+executable over 10 MiB.
 
-Keep `Cargo.lock` current. The package script rejects binaries over 10 MiB per
-architecture. Test fixtures must use temporary homes and state directories.
-Never install hooks into the contributor's account, type into existing user
-terminals, or terminate existing agents from an automated test.
+## Tests
+
+- Use a temporary state directory and a temporary home. `tests/common` has a
+  sandbox that stops its sessions when it is dropped.
+- Never run a real agent. The stand-in agent in `tests/common` calls the real
+  hook command and is built by the test.
+- Never talk to a real terminal. Effects are tested against a recording
+  implementation of `Terminals`.
+- Never install hooks into the contributor's account, type into existing
+  terminals, or signal a process the test did not start.
+- Spawn the binary through `common::cli`, which clears ambient `GRAVEYARD_*`
+  variables, so the suite passes inside a Graveyard coordinator.
+
+## Where things go
+
+- Decisions belong in pure functions: `lifecycle`, `watch::judge`,
+  `ui::state`, `ui::model::classify`, `agents`. Test them there.
+- Terminal effects go behind `terminal::Terminals`. Nothing else names a
+  terminal application.
+- Process inspection lives in `native`, agent protocols in `capture`,
+  session hosting in `runtime::pty`.
+- A phase change is one guarded statement: state the phase and owner you
+  observed. Do not add an unconditional update.
+- A step that fails is reported with its reason. Do not discard a `Result`
+  unless the comment beside it says why the outcome cannot matter.
 
 ## What a useful change includes
 
-- A clear trigger and expected outcome.
-- A regression test for a fixed failure, especially identity or concurrency bugs.
-- Accurate compatibility notes when depending on an agent's internal registry.
-- Evidence for native integration changes. A fixture is useful, but is not a
-  substitute for testing the actual macOS path.
+- A clear trigger and the expected outcome.
+- A regression test for a fixed failure, especially for identity, concurrency
+  or anything that closes, kills or deletes.
+- Honest notes in `docs/verification.md` when a change needs a real Ghostty
+  window or a real agent to confirm.
 
-Keep process inspection in `native`, agent protocols in `capture`, argument
-policy in `agents`, and recovery decisions in `lifecycle`. Application workflows
-compose those modules. Avoid introducing interfaces or layers until more than
-one implementation or a specific testability need justifies them.
-
-The correctness rule is simple: recover the exact conversation in the exact
-terminal, or leave the terminal alone and explain why recovery was skipped.
+The correctness rule: resume the exact conversation, or leave it alone and say
+why.

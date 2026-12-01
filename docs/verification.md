@@ -1,157 +1,134 @@
 # Verification
 
-Evidence collected on October 31, 2026, on Apple Silicon macOS with Ghostty
-1.4.0. The macOS workflow is implemented. Release qualification is tracked
-separately from implementation; no claim of exhaustive crash-proof behavior is
-made.
+What has been checked, and what has not. Evidence was collected on
+December 1, 2026, on Apple Silicon macOS with Ghostty installed.
 
 ## Automated checks
 
-- **120 Rust tests pass** across session storage, adapters, installation,
-  lifecycle behavior, the interactive fleet, and cross-harness MCP orchestration.
-- Formatting and strict Clippy checks pass for all targets in the checkout,
-  including the test and release-tool sources.
-- RustSec `cargo-audit` 0.22.2 scanned 70 locked dependencies against 1,395
-  advisories with warnings denied: no reported vulnerabilities or warnings.
-- The package contains a standalone native executable, MIT license, README,
-  contributor guide, documentation, third-party notices for 43 normal/build
-  dependencies, and a SHA-256 checksum sidecar.
-- The Apple Silicon executable measures approximately **2.9 MB**, below the
-  enforced **10 MiB** limit. SQLite is compiled in. The dynamic dependencies are
-  macOS system libraries (`libSystem` and `libiconv`).
-- The extracted package runs with an empty environment plus HOME and system
-  PATH; no Python, uv, Node, Cargo, or Rust toolchain is available on that PATH.
-  Diagnostics leave absent state untouched.
-
-The repository runs macOS/Linux CI checks, a macOS packaging smoke check,
-and RustSec auditing on GitHub. The initial published build passed all jobs;
-subsequent results are available in the [CI workflow](https://github.com/cristipufu/graveyard/actions/workflows/ci.yml).
-
-The dependency refresh uses the latest stable direct releases and refreshes
-compatible transitive packages. A standard SHA-256 known-answer test verifies
-that the `sha2` 0.11 migration preserves existing installer ownership fingerprints.
-
-## Homebrew integration
-
-Version 0.1.0 adds a formula, a prebuilt Apple Silicon macOS 26 bottle, and a
-release-driven tap updater. Installer tests cover stable opt paths, missing links,
-standalone migration, modified old binaries, ownership-preserving uninstall,
-upgrade detection, old manifest compatibility, and rollback after file deletion.
-The tap's CI builds from source and tests both the formula and the resulting
-bottle. Setup/uninstall verification uses a disposable HOME.
-
-## Native integration evidence
-
-Read-only capture against the running workspace resolved five exact bindings:
-two Claude Code, two agy, and one Grok Build. Native inventory enumerated eight
-terminals and distinguished tabs sharing a directory. Installed executables
-included Claude Code 2.1.316, Codex 0.166.0, and Grok Build 1.0.70.
-
-Two pre-existing shared-server Codex sessions could not be attributed safely.
-Their diagnostic state reports unavailable or ambiguous identity. No directory,
-recent transcript, or title-based guess was substituted. The installed Codex
-shim uses a dedicated server for new interactive sessions.
-
-The opt-in native fixture creates and closes only its own Ghostty window. It
-uses a saved binding, an original shell that exits, a new interactive shell,
-the generated shell integration, and a fake local agent. These cases passed:
-
-| Agent fixture | Shell | Acknowledgement |
-| --- | --- | --- |
-| Claude | zsh | Detached hook without host hints, resolved through owning-agent TTY |
-| Codex | zsh | Exact lifecycle hook; dedicated-server flag retained |
-| agy | zsh | Native conversation/workspace hook payload |
-| Grok | zsh | Registry matching PID and process birth time |
-| Claude | bash | Detached hook without host hints, resolved through owning-agent TTY |
-
-Each fixture verified the native terminal UUID, automatic prompt invocation,
-exact resume arguments, conversation acknowledgement, and retirement on normal
-exit. It sent no input to existing user terminals and launched no authenticated
-agent or model request.
-
-To reproduce with Ghostty already running:
+Run them with:
 
 ```sh
-cargo build --release --locked --bin graveyard --example native_e2e
-./target/release/examples/native_e2e ./target/release/graveyard claude
-./target/release/examples/native_e2e ./target/release/graveyard codex
-./target/release/examples/native_e2e ./target/release/graveyard agy
-./target/release/examples/native_e2e ./target/release/graveyard grok
-./target/release/examples/native_e2e ./target/release/graveyard claude bash
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+node --test tests/bridges.mjs
 ```
 
-The real-agent fixture passed with **OpenCode 1.19.5**.
-It created isolated agent/config/data roots, seeded a local session without a
-model call, and launched the CLI through generated shell recovery in its own
-Ghostty window. It acknowledged the exact target and preserved the allowlisted
-launch options. The fixture created that session through a temporary local API
-server, then resumed it in the normal local TUI. No credentials were configured
-and no prompts were submitted. Pi is not a Graveyard agent.
+- 198 Rust tests and 2 Node tests pass on macOS. They also pass when run from
+  inside a Graveyard coordinator: every test clears the ambient `GRAVEYARD_*`
+  variables and uses a temporary state directory.
+- The release executable is about 2.8 MiB, under the 10 MiB budget CI enforces
+  on each platform. It links only `libSystem` and `libiconv`.
+- Process-level tests are macOS only, because process inspection has a macOS
+  implementation only. The rest also pass on Linux: the CI steps were run in a
+  Linux container with the CI toolchain (format, Clippy, tests, the bridge
+  tests, and a release build).
 
-```sh
-# Requires a locally installed OpenCode and a running Ghostty.
-cargo build --release --locked
-cargo run --locked --example real_agents_e2e -- target/release/graveyard
-```
+## What the tests exercise for real
 
-Node development tests cover OpenCode route selection and loading states, plus
-bridge child-process errors, deduplication, ordering, and returning rapidly to
-a previous conversation. Node is not required by the Graveyard executable.
-Reproduce with `node --test tests/bridges.mjs`.
+These run real processes in a temporary state directory, with no terminal
+application involved:
 
-Additional Rust coverage checks schema migration, non-UUID OpenCode IDs,
-rejection of a stored session file, late-observation rejection,
-watcher/acknowledgement races, JSONC preservation, and ownership-preserving
-bridge setup/uninstall.
+- **Session host.** `graveyard pty-host` is started, daemonizes, and reports
+  ready. A failed start returns the reason. Stopping a session stops its
+  processes, verified by pid and birth time, and removes its socket and record.
+- **Viewport.** `graveyard attach` relays a 300 KB paste to a raw-mode program
+  and receives the echo byte for byte. A viewport that attaches late receives
+  the terminal modes and the replay. A viewport follows its record to another
+  session, and exits when told to close.
+- **Capture.** A stand-in agent, built by the test and named `claude`, calls
+  the real `graveyard hook` command the way a lifecycle hook does. The
+  conversation it reports is saved under the session key its host set.
+- **Turn state.** The stand-in sends `UserPromptSubmit` and `Notification`
+  events, and the sidebar's model reports working and waiting accordingly.
+- **Resume.** The host and agent are killed without warning. The watcher pass
+  leaves the row resumable. A resume starts a new host under the same key; the
+  stand-in is started with `--resume <the saved ID>` and the coordinator
+  wiring; the row returns to active when it reports that ID. A second resume
+  attempt is refused while the first is under way.
+- **Refusals.** A resumed agent that reports another conversation is marked for
+  attention and the saved ID is kept. A missing directory fails the resume. An
+  agent that exited, and a session that ended by itself, are retired and not
+  resumed.
+- **Retry.** While the mismatched agent is still running, a retry is refused
+  and a later watcher pass does not replace the saved ID. Once it has exited,
+  a retry stops the leftover shell and resumes the saved conversation under a
+  new host.
+- **Agents named after their version.** The stand-in is installed as
+  `versions/9.9.9` behind a `claude` launcher, so its process is named
+  `9.9.9`. It is captured, and it is still recognised, with its later hooks
+  accepted, after the launcher is pointed at a newer version.
+- **Nested agents.** A one-shot run and an interactive run started inside a
+  coordinator fire a session start and a stop under the coordinator's key, with
+  another conversation ID. The saved conversation and the turn state do not
+  change.
+- **Stopping.** A child that ignores the hangup is ended when its session is
+  stopped. A session that is over is forgotten on the next watcher pass.
+- **Launch directory.** An agent that reports another working directory is
+  still saved, and resumed, in the directory it was started in.
+- **Generated commands.** Coordinator launch commands are run through `/bin/sh`
+  against stand-in agents, with a directory containing quotes and a command
+  substitution. The stand-ins receive the exact directory and arguments. For
+  all five agents, the arguments a coordinator is started with read back as an
+  interactive session, and a resume built from them starts it the same way.
 
-A separate fixture bootstrapped a uniquely named temporary launchd job using
-the generated helper plist. The background helper started and completed native
-capture, then the fixture removed its own job. Existing startup configuration
-and terminal contents were untouched. Reproduce with:
+## Pure logic
 
-```sh
-cargo build --release --locked --example launch_agent_e2e
-./target/release/examples/launch_agent_e2e ./target/release/graveyard
-```
+- Lifecycle: one exclusive claim under eight concurrent launchers; a launcher
+  cannot fail another's claim; a stale observer cannot demote or retire a newer
+  row; a retired process cannot be revived by a late observation; an unreadable
+  row does not hide the others; old retired rows are purged.
+- Watcher decision: a vanished host is never retired; an agent that exited
+  under a live host is; a claim is given time, then marked for attention.
+- Sidebar state: every action names its session by key; closing needs `y`;
+  pasted text is never run as keys; selection follows the session across
+  refreshes; the demo never produces an effect.
+- Renderer: at 32 columns no row exceeds the pane, the help, the confirmation
+  and the new-coordinator form are not cut, and double-width text cannot push a
+  row past the edge.
+- Input: sequences split across reads, a lone escape, bracketed paste, and
+  split UTF-8.
+- Effects, against a recording terminal: a launch builds the grid beside the
+  sidebar's own pane; the grid replaces only panes Graveyard created; nothing
+  is arranged while the sidebar's pane is unknown; a full grid displaces the
+  last slot; closing retires, stops and forgets; a terminal failure is reported
+  and leaves sessions alone.
+- Installer: dry run writes nothing; setup is idempotent byte for byte; hook
+  edits keep order and formatting; an upgrade that adds an event appends it and
+  moves nothing a person wrote; a value it cannot read blocks an install but
+  not a removal; symlinked configuration is edited through
+  the link; shell startup files are never touched; an upgrade removes blocks
+  older versions wrote; agents that are not installed are skipped; uninstall
+  removes only files setup created; interrupted setup rolls back; no backup
+  copies are left behind.
+- Storage: concurrent writers in threads and processes; a writer killed
+  mid-transaction; a corrupt database and a future schema are left intact.
 
-Ghostty 1.4.0 source inspection confirms persistence of its native UUID. The
-fixture replaces the shell in a live terminal; it does not quit Ghostty or
-restart macOS.
+## Checked by hand
 
-## Failure cases exercised
+- The four AppleScript sources compile against Ghostty's scripting dictionary
+  (`osacompile`). They were not run.
+- The sidebar was driven in a private pty at 33 columns. With two spinners
+  animating it writes about 1.4 KB a second and uses about 0.1% of one core.
+- `pgrep -x ghostty` run from inside Ghostty finds nothing, because `pgrep`
+  skips its own ancestors. The code no longer uses it.
 
-| Area | Checks |
-| --- | --- |
-| Identity | Same-directory conversations, UUID casing, switched sessions, stale registries, PID birth checks, ambiguous TTY mappings, duplicate IDs |
-| Restore lifecycle | One exclusive claim under concurrency, interrupted claims, failed attempts without retry loops, mismatched acknowledgement preserving the saved ID |
-| Deliberate exits | Original-shell retirement, delayed observations cannot revive a retired process, closed-terminal confirmation, Ghostty generation changes |
-| Argument handling | No initial prompt replay, boolean/value flag distinctions, explicit resume IDs, tampered saved options rejected, Codex shim recursion refused, child exit status retained |
-| Persistence | Concurrent writers in threads and processes, abrupt child exit mid-transaction, corrupt database retention, future schema refusal, late exit cannot erase a new conversation |
-| Adapter parsing | Registry ambiguity, process argument/environment separation, malformed bytes, deterministic random parser inputs, agy clear/switch/partial-write/truncation/rotation cases |
-| Setup | Dry-run without writes, idempotence, hook merging, malformed configuration preflight, unowned executable protection, symlink refusal, shell syntax and existing prompt preservation |
-| Setup recovery | Rollback after incomplete writes, committed journal recognition, retained concurrent user edits, original executable mode restoration, invalid backup path refusal |
-| Uninstall | Managed blocks removed, user hooks and additions retained, modified owned executable preserved, malformed configuration blocks partial removal |
-| Subprocesses | Deadlines, bounded output, inherited pipes held open by descendants, owned-child cleanup, downstream broken pipes |
-| Paths/input | Missing directories retained, invalid/non-UTF-8 paths diagnosed, quoted paths preserved, oversized/malformed hook payload rejection |
-| Fleet UI & MCP | Board/Fleet/Sidebar rendering, SGR mouse hit-testing, truncated CSI input safety, per-session MCP injection, model/effort flag translation, Content-Length & JSONL MCP framing, and multi-round Codex ⇄ Grok reviewer ping-pong simulation |
+## Not verified
 
-## Release qualification still required
+These need a person at a real Ghostty window. None of them was run:
 
-These are external integration and distribution checks, not missing automatic
-capture, installer, or restore implementations:
+- Building, rearranging and closing the grid through Ghostty's AppleScript
+  interface, including the sidebar width after a rebuild.
+- That Ghostty shows the notification Graveyard asks for when a coordinator
+  starts waiting.
+- A real agent of each kind as a coordinator: launch, hook capture, resume
+  after a reboot, and the acpee wiring. The tests use a stand-in for Claude
+  Code only.
+- Claude Code's `Stop` and `Notification` hooks firing as the tests assume.
+- The first-run setup prompt, the LaunchAgent under launchd, and macOS
+  Automation permission being granted, denied or revoked.
+- Installing acpee through Homebrew from the sidebar.
+- Upgrading an installation made by an earlier version on a real account.
 
-- Quit/reopen Ghostty and restart macOS in a disposable account or VM; compare
-  native UUIDs and exact conversations across a mixed-agent workspace.
-- Resume real authenticated sessions for every supported agent version,
-  including in-agent conversation switches, expired authentication, missing
-  worktrees, and CLI upgrades.
-- Exercise login-helper startup and macOS Automation permission grant, denial,
-  and revocation from a clean account with delayed shell initialization.
-- Validate clean-machine installation on each architecture advertised for release.
-  Direct-download macOS archives need separate quarantine/signing qualification;
-  Homebrew formula installation does not require notarization.
-
-The complete acceptance scenario is in
-[user-experience.md](user-experience.md#release-acceptance-scenario).
-Native Linux recovery, fish integration, and remote SSH recovery are outside the
-current macOS release scope.
+`examples/launch_agent_e2e.rs` starts the watcher under a temporary launchd
+job. It is opt-in and was not run for this document.
