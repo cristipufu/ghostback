@@ -14,7 +14,7 @@ cargo test --locked
 node --test tests/bridges.mjs
 ```
 
-- 198 Rust tests and 2 Node tests pass on macOS. They also pass when run from
+- 199 Rust tests and 2 Node tests pass on macOS. They also pass when run from
   inside a Graveyard coordinator: every test clears the ambient `GRAVEYARD_*`
   variables and uses a temporary state directory.
 - The release executable is about 2.8 MiB, under the 10 MiB budget CI enforces
@@ -80,6 +80,10 @@ application involved:
   row does not hide the others; old retired rows are purged.
 - Watcher decision: a vanished host is never retired; an agent that exited
   under a live host is; a claim is given time, then marked for attention.
+- Subagents: the agent, model and effort of each are read from the status
+  record acpee 0.2.1 writes, where either of the last two can be null. The
+  agent ends each subagent row, the model and effort show for the selected
+  coordinator only, and a narrow pane drops the agent first.
 - Sidebar state: every action names its session by key; closing needs `y`;
   pasted text is never run as keys; selection follows the session across
   refreshes; the demo never produces an effect.

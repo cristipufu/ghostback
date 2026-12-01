@@ -25,26 +25,48 @@ fn status_json_becomes_sidebar_workers() {
     assert_eq!(workers[1].name, "reviewer");
     assert!(parse_status(r#"{"daemon":"stopped"}"#, "k").is_empty());
     assert!(parse_status("not json", "k").is_empty());
-    // acpee 0.2.0 does not say what a subagent runs with. A status that does is read.
+    // Before 0.2.1 acpee did not say what a subagent runs with.
     assert_eq!(
         (workers[0].model.as_deref(), workers[0].effort.as_deref()),
         (None, None)
     );
-    let named = parse_status(
-        r#"{"agents":[{"agent":{"id":"agt_2","name":"builder","profile_id":"codex",
-            "status":"running_turn","model":"gpt-5.4","effort":"high"}}]}"#,
+    // From 0.2.1 each record carries `model` and `effort`, either of which can
+    // be null when the harness does not expose it.
+    let reported = parse_status(
+        r#"{"timed_out":false,"seq":7,"agents":[
+          {"id":"agt_2","name":"builder","profile_id":"claude","role":"builder","group_id":null,
+           "worktree_of":null,"workspace_mode":"git_worktree","repo_root":"/tmp/r","cwd":"/tmp/r",
+           "worktree_branch":"acpee/agt_2","acp_session_id":"s1","model":"opus-test","effort":"xhigh",
+           "created_at_epoch_ms":1,"status":"running_turn",
+           "activity":{"current_tool_title":"Edit"},"pending_interrupt":null},
+          {"id":"agt_3","name":"advisor","profile_id":"grok","role":"advisor","status":"idle",
+           "cwd":"/tmp/r","model":"grok-test","effort":null},
+          {"id":"agt_4","name":"plain","profile_id":"agy","role":"custom","status":"idle",
+           "cwd":"/tmp/r","model":null,"effort":null}
+        ],"tasks":[],"pending_interrupts":[]}"#,
         "k",
     );
+    let runs: Vec<_> = reported
+        .iter()
+        .map(|worker| (worker.model.as_deref(), worker.effort.as_deref()))
+        .collect();
     assert_eq!(
-        (named[0].model.as_deref(), named[0].effort.as_deref()),
-        (Some("gpt-5.4"), Some("high"))
+        runs,
+        [
+            (Some("opus-test"), Some("xhigh")),
+            (Some("grok-test"), None),
+            (None, None)
+        ]
     );
+    assert_eq!(reported[0].profile_id, "claude");
+    assert_eq!(reported[0].current_tool.as_deref(), Some("Edit"));
 }
 
 #[test]
 fn version_line_accepts_the_compatible_range() {
     assert!(accepted_version("acpee 0.1.1\n"));
     assert!(accepted_version("acpee 0.2.0"));
+    assert!(accepted_version("acpee 0.2.1"));
     assert!(accepted_version("acpee v0.1.2"));
     assert!(accepted_version("acpee 0.2.0-rc.1"));
     assert!(accepted_version("acpee 0.1.1+build.7"));

@@ -35,8 +35,9 @@ pub struct Subagent {
     pub current_tool: Option<String>,
     pub last_line: Option<String>,
     pub waiting: bool,
-    /// The model and reasoning effort it was started with, when acpee's status
-    /// names them. acpee 0.2.0 does not.
+    /// The model and reasoning effort it is running with. acpee reports them
+    /// from 0.2.1; with an older one, or a harness that exposes neither, they
+    /// are absent.
     pub model: Option<String>,
     pub effort: Option<String>,
 }

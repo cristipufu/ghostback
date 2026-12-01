@@ -37,8 +37,8 @@ the tool each is running and, at the end of the row, the agent it runs in. A
 subagent that needs an answer shows `◆ waiting`. Answer it in the coordinator.
 
 Select a coordinator to also see the model and effort of each subagent, on a
-dim line under it. That line appears when acpee's status names them; acpee
-0.2.0 does not yet, so today you see the agent only.
+dim line under it. That needs acpee 0.2.1 or newer; with an older one you see
+the agent only.
 
 Coordinators need acpee 0.1.1 or newer. If none is installed, Graveyard asks
 before running `brew install cristipufu/tap/acpee`, and the footer shows that
