@@ -34,6 +34,16 @@ pub fn key_pid(key: &str) -> Option<u32> {
     (pid > 1 && pid <= i32::MAX as u32).then_some(pid)
 }
 
+/// The path a process was executed from, as the kernel saved it when the
+/// process started. It sits between the argument count and the arguments. It
+/// is still there after the file itself was deleted or replaced.
+pub fn parse_exec_path(bytes: &[u8]) -> Option<PathBuf> {
+    let tail = bytes.get(4..)?;
+    let end = tail.iter().position(|byte| *byte == 0)?;
+    let path = std::str::from_utf8(&tail[..end]).ok()?;
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
 pub fn parse_argv(bytes: &[u8]) -> Result<Vec<String>> {
     if bytes.len() < 4 {
         return Err(invalid("truncated process arguments"));
@@ -153,11 +163,23 @@ fn read_process(pid: u32, with_argv: bool) -> Result<Process> {
     // SAFETY: buffer is writable for its advertised length; libproc reads only this PID.
     let length =
         unsafe { libc::proc_pidpath(pid as i32, path.as_mut_ptr().cast(), path.len() as u32) };
-    if length <= 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let end = path.iter().position(|b| *b == 0).unwrap_or(length as usize);
-    let executable = PathBuf::from(std::str::from_utf8(&path[..end])?);
+    let executable = if length > 0 {
+        let end = path.iter().position(|b| *b == 0).unwrap_or(length as usize);
+        PathBuf::from(std::str::from_utf8(&path[..end])?)
+    } else {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ENOENT) {
+            return Err(error.into());
+        }
+        // The program file was deleted or replaced while the process runs: an
+        // upgrade does exactly that. The process is still there and is still
+        // itself, so it is read all the same, with the path it was started
+        // from. That file may be gone; a caller that needs it finds out when
+        // it opens it.
+        with_procargs(pid, |bytes| Ok(parse_exec_path(bytes)))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    };
     let argv = if with_argv {
         read_argv(pid)?
     } else {
@@ -177,6 +199,13 @@ fn read_process(pid: u32, with_argv: bool) -> Result<Process> {
 /// argv would otherwise replace the saved launch options with nothing.
 #[cfg(target_os = "macos")]
 fn read_argv(pid: u32) -> Result<Vec<String>> {
+    with_procargs(pid, parse_argv)
+}
+
+/// Reads a process's `KERN_PROCARGS2` buffer, hands it to `parse`, and wipes
+/// it: the buffer also holds the process's environment.
+#[cfg(target_os = "macos")]
+fn with_procargs<T>(pid: u32, parse: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
     let mut length = 0usize;
     // SAFETY: size-only sysctl query; mib is valid and no values are changed.
@@ -206,7 +235,7 @@ fn read_argv(pid: u32) -> Result<Vec<String>> {
         )
     };
     let parsed = if result == 0 {
-        parse_argv(&buffer[..length.min(buffer.len())])
+        parse(&buffer[..length.min(buffer.len())])
     } else {
         Err(invalid("process arguments are unavailable"))
     };

@@ -512,6 +512,56 @@ fn the_close_question_asks_acpee_about_this_coordinator_only() {
 }
 
 #[test]
+fn hooks_still_count_after_an_upgrade_deleted_the_session_hosts_program() {
+    let sandbox = Sandbox::new();
+    let terminal = RecordingTerminal::with_panes(&[(SIDEBAR, SIDEBAR_TTY)]);
+    let mut ctx = context(&sandbox, &terminal);
+    // The session host runs from a copy of the program, the way a coordinator
+    // runs from the version Homebrew removes when the next one is installed.
+    let old = tempfile::tempdir().unwrap();
+    let old_program = old.path().join("graveyard");
+    std::fs::copy(sandbox.exe(), &old_program).unwrap();
+    ctx.exe.clone_from(&old_program);
+    // The agent has one more thing to report, later.
+    std::fs::write(sandbox.state().join("fake-late"), "UserPromptSubmit\n").unwrap();
+    let key = launched(&sandbox, &ctx);
+    let host = runtime::live_pty(sandbox.state(), &key).unwrap();
+    let host_pid = graveyard::native::key_pid(&host.host_key).unwrap();
+    assert_eq!(
+        graveyard::activity::load(sandbox.state(), &key).map(|now| now.turn),
+        Some(graveyard::activity::Turn::Waiting)
+    );
+
+    // The upgrade: the old version's file is gone, the host keeps running.
+    std::fs::remove_file(&old_program).unwrap();
+    assert!(graveyard::native::alive(&host.host_key));
+    let started_from = graveyard::native::process(host_pid).unwrap().executable;
+    assert!(!started_from.exists(), "{}", started_from.display());
+
+    // The agent reports a new turn. The hook finds its session host all the
+    // same, so the turn is recorded and nothing is skipped.
+    std::fs::write(sandbox.state().join("fake-go"), "").unwrap();
+    let done = sandbox.state().join(format!("fake-late-done-{key}"));
+    wait_for("the late hook to run", Duration::from_secs(15), || {
+        done.exists()
+    });
+    assert_eq!(
+        graveyard::activity::load(sandbox.state(), &key).map(|now| now.turn),
+        Some(graveyard::activity::Turn::Working)
+    );
+    let health = sandbox.store.health_status().unwrap();
+    assert_eq!(
+        health.get("hook.claude").map(String::as_str),
+        Some("captured")
+    );
+
+    // And it can still be closed: the host is found and stopped.
+    let outcome = effects::execute(&ctx, GridLayout::Single, &Effect::Close(key.clone()));
+    assert!(!outcome.error, "{:?}", outcome.message);
+    assert!(!graveyard::native::alive(&host.host_key));
+}
+
+#[test]
 fn closing_retires_stops_and_forgets_the_session() {
     let sandbox = Sandbox::new();
     let terminal = RecordingTerminal::with_panes(&[(SIDEBAR, SIDEBAR_TTY)]);

@@ -2,6 +2,14 @@
 
 Each section becomes the notes of that release.
 
+## 0.1.7
+
+**Fixed**
+
+- A coordinator started before an upgrade keeps working after it. Homebrew deletes the old version's files, and Graveyard could then no longer inspect processes still running from them. The coordinator's hooks were ignored, and closing it would have left its acpee daemon and subagents running.
+- Subagents no longer vanish when acpee misses one answer, for example while acpee itself is being upgraded. They stay for up to 30 seconds. After that they go, and a notice says acpee is not answering.
+- A long run keeps its subagents when `acpee status` grows past 1 MiB.
+
 ## 0.1.6
 
 **New**

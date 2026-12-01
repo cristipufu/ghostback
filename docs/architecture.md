@@ -23,6 +23,12 @@ coordinator.
 - A process is named by its pid together with its birth time. Every signal
   Graveyard sends goes to a process checked that way first, so a reused pid is
   never signalled.
+- A process is read even when its program file is gone. An upgrade deletes the
+  version a running session was started from, and macOS then has no path for
+  that process. Its pid, birth time, name and arguments still identify it, and
+  its path is given as the one it was started from. Taking such a process for
+  unreadable made hooks give up at the session host, and taking it for gone
+  left an acpee daemon running.
 - A conversation is the exact ID the agent reports. It is never inferred from a
   directory, a title, a transcript's modification time, or which pane is
   focused.

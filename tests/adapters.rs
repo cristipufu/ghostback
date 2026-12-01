@@ -299,3 +299,31 @@ fn a_one_shot_run_or_two_agents_at_one_depth_name_no_session() {
     let (children, by_pid) = table(process(12, 11, "vim", &["vim"]), Vec::new());
     assert_eq!(find(&children, &by_pid), None);
 }
+
+#[test]
+fn the_path_a_process_started_from_is_read_from_its_arguments_block() {
+    use graveyard::native::parse_exec_path;
+    // The block macOS keeps: an argument count, the path the process was
+    // executed from, padding, then the arguments and the environment.
+    let mut block = 2i32.to_ne_bytes().to_vec();
+    block.extend_from_slice(b"/opt/homebrew/Cellar/graveyard/0.1.4/bin/graveyard\0\0\0\0");
+    block.extend_from_slice(b"graveyard\0pty-host\0SECRET=1\0");
+    assert_eq!(
+        parse_exec_path(&block),
+        Some(std::path::PathBuf::from(
+            "/opt/homebrew/Cellar/graveyard/0.1.4/bin/graveyard"
+        ))
+    );
+    // Nothing usable gives nothing, never a guess.
+    assert_eq!(parse_exec_path(&[]), None);
+    assert_eq!(parse_exec_path(&1i32.to_ne_bytes()), None);
+    let mut empty = 1i32.to_ne_bytes().to_vec();
+    empty.extend_from_slice(b"\0arg\0");
+    assert_eq!(parse_exec_path(&empty), None);
+    let mut unterminated = 1i32.to_ne_bytes().to_vec();
+    unterminated.extend_from_slice(b"/bin/never-ends");
+    assert_eq!(parse_exec_path(&unterminated), None);
+    let mut not_text = 1i32.to_ne_bytes().to_vec();
+    not_text.extend_from_slice(&[0xff, 0xfe, 0]);
+    assert_eq!(parse_exec_path(&not_text), None);
+}

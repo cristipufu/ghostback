@@ -13,6 +13,7 @@ use crate::terminal::Surface;
 use crate::{capture, enroll, native};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// A helper an agent starts with itself, such as an MCP server, is not a tool
@@ -253,9 +254,21 @@ fn viewport_for(
 /// Builds the sidebar's view of every coordinator. `surfaces` is the latest
 /// pane inventory, or empty when none has been taken yet.
 pub fn collect(store: &Store, surfaces: &[Surface], with_workers: bool) -> Snapshot {
+    collect_with(store, surfaces, with_workers).0
+}
+
+/// [`collect`], and the keys of the coordinators whose subagents could not be
+/// read this time. Their rows are empty in the snapshot; [`WorkerMemory`]
+/// decides what to show for them.
+pub fn collect_with(
+    store: &Store,
+    surfaces: &[Surface],
+    with_workers: bool,
+) -> (Snapshot, Vec<String>) {
     let state_dir = &store.directory;
     let enrolled = enroll::list(state_dir);
     let mut snapshot = Snapshot::default();
+    let mut unread = Vec::new();
     let (bindings, unreadable) = store.bindings_checked().unwrap_or_default();
     if !unreadable.is_empty() {
         snapshot.notices.push(format!(
@@ -272,7 +285,7 @@ pub fn collect(store: &Store, surfaces: &[Surface], with_workers: bool) -> Snaps
         snapshot.notices.push(WATCHER_DOWN.into());
     }
     if enrolled.is_empty() {
-        return snapshot;
+        return (snapshot, unread);
     }
     let bindings: HashMap<String, Binding> = bindings
         .into_iter()
@@ -365,17 +378,81 @@ pub fn collect(store: &Store, surfaces: &[Surface], with_workers: bool) -> Snaps
             .filter(|coordinator| coordinator.running)
             .map(|coordinator| coordinator.key.clone())
             .collect();
-        for worker in crate::acpee::load_workers(state_dir, &keys) {
-            if let Some(coordinator) = snapshot
-                .coordinators
-                .iter_mut()
-                .find(|coordinator| coordinator.key == worker.coordinator_key)
-            {
-                coordinator.workers.push(worker);
+        for (key, read) in crate::acpee::load_workers(state_dir, &keys) {
+            match read {
+                Some(workers) => {
+                    if let Some(coordinator) = snapshot
+                        .coordinators
+                        .iter_mut()
+                        .find(|coordinator| coordinator.key == key)
+                    {
+                        coordinator.workers = workers;
+                    }
+                }
+                None => unread.push(key),
             }
         }
     }
-    snapshot
+    (snapshot, unread)
+}
+
+/// How long subagents stay on screen after acpee stops answering for them.
+pub const WORKERS_GRACE: Duration = Duration::from_secs(30);
+
+/// What the sidebar last knew about each coordinator's subagents, for the
+/// passes where acpee is not asked and the passes where it does not answer.
+///
+/// One failed read must not empty the list: acpee is missing for a moment
+/// while it is upgraded, and slow when the machine is busy. The rows stay as
+/// they were for [`WORKERS_GRACE`]. After that they go, and a notice says why,
+/// so rows that are no longer being updated are not taken for live ones.
+#[derive(Default)]
+pub struct WorkerMemory {
+    /// Since when each coordinator's subagents could not be read.
+    failing: HashMap<String, Instant>,
+}
+
+impl WorkerMemory {
+    /// Fills in `snapshot` from `previous`. `unread` is `None` on a pass that
+    /// did not ask acpee, and otherwise the coordinators it could not read.
+    pub fn settle(
+        &mut self,
+        snapshot: &mut Snapshot,
+        previous: Option<&Snapshot>,
+        unread: Option<&[String]>,
+        now: Instant,
+    ) {
+        self.failing.retain(|key, _| snapshot.find(key).is_some());
+        let mut silent = Vec::new();
+        for coordinator in &mut snapshot.coordinators {
+            let key = &coordinator.key;
+            let asked = unread.is_some();
+            let failed = unread.is_some_and(|keys| keys.contains(key));
+            if asked && !failed {
+                // A fresh answer, which the snapshot already holds.
+                self.failing.remove(key);
+                continue;
+            }
+            if failed {
+                self.failing.entry(key.clone()).or_insert(now);
+            }
+            let expired = self
+                .failing
+                .get(key)
+                .is_some_and(|since| now.duration_since(*since) >= WORKERS_GRACE);
+            if expired {
+                coordinator.workers.clear();
+                silent.push(coordinator.project.clone());
+            } else if let Some(before) = previous.and_then(|previous| previous.find(key)) {
+                coordinator.workers.clone_from(&before.workers);
+            }
+        }
+        for project in silent {
+            snapshot
+                .notices
+                .push(format!("{project}: no answer from acpee"));
+        }
+    }
 }
 
 #[cfg(test)]

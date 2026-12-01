@@ -326,6 +326,7 @@ pub fn run(
         let reader = Arc::clone(&context);
         std::thread::spawn(move || {
             let mut last: Option<Snapshot> = None;
+            let mut workers = model::WorkerMemory::default();
             let mut pass = 0usize;
             let mut watcher_down: Option<Instant> = None;
             let mut watcher_restarted: Option<Instant> = None;
@@ -334,7 +335,8 @@ pub fn run(
                 // on every other pass and carried over in between.
                 let with_workers = pass.is_multiple_of(2);
                 pass += 1;
-                let mut snapshot = model::collect(&reader.store, &reader.surfaces(), with_workers);
+                let (mut snapshot, unread) =
+                    model::collect_with(&reader.store, &reader.surfaces(), with_workers);
                 // The watcher needs a moment to report after it starts, so a
                 // watcher that only just went quiet is not worth a line. One that
                 // stays down is started again from here, and mentioned.
@@ -360,13 +362,12 @@ pub fn run(
                         }
                     }
                 }
-                if !with_workers && let Some(previous) = &last {
-                    for coordinator in &mut snapshot.coordinators {
-                        if let Some(before) = previous.find(&coordinator.key) {
-                            coordinator.workers.clone_from(&before.workers);
-                        }
-                    }
-                }
+                workers.settle(
+                    &mut snapshot,
+                    last.as_ref(),
+                    with_workers.then_some(unread.as_slice()),
+                    Instant::now(),
+                );
                 if last.as_ref() != Some(&snapshot) {
                     last = Some(snapshot.clone());
                     if messages.send(Message::Snapshot(snapshot)).is_err() {

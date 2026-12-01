@@ -37,6 +37,11 @@ doing: the tool it is running, or between tools its last thought, or
 `thinking`. A subagent that needs an answer shows `◆ waiting` there. Answer it
 in the coordinator.
 
+The rows come from asking acpee every few seconds. When acpee does not answer,
+because it is being upgraded or the machine is busy, the rows stay as they
+were. After 30 seconds without an answer they go, and a line under the title
+says `<project>: no answer from acpee`. They return with the next answer.
+
 Select a coordinator to also see the model and effort of each subagent, on a
 dim line under it. That needs acpee 0.2.1 or newer; with an older one you see
 the agent only.

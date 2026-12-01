@@ -54,14 +54,17 @@ fn nonblocking(pipe: &impl std::os::fd::AsRawFd) -> Result<()> {
     Ok(())
 }
 
-fn drain(pipe: &mut impl Read, bytes: &mut Vec<u8>) -> Result<bool> {
+fn drain(pipe: &mut impl Read, bytes: &mut Vec<u8>, limit: usize) -> Result<bool> {
     let mut buffer = [0u8; 8192];
     for _ in 0..16 {
         match pipe.read(&mut buffer) {
             Ok(0) => return Ok(true),
             Ok(count) => {
-                if bytes.len() + count > MAX_OUTPUT {
-                    return Err(invalid("subprocess output exceeded the 1 MiB limit"));
+                if bytes.len() + count > limit {
+                    return Err(invalid(format!(
+                        "subprocess output exceeded the {} MiB limit",
+                        limit / 1_048_576
+                    )));
                 }
                 bytes.extend_from_slice(&buffer[..count]);
             }
@@ -88,6 +91,26 @@ pub fn output_with(
     run(program, args, env, timeout, false)
 }
 
+/// Like [`output`], for a program whose output can be larger than the usual
+/// limit. `limit` is in bytes.
+#[cfg(unix)]
+pub fn output_up_to(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    limit: usize,
+) -> Result<String> {
+    let done = run_to_end(program, args, &[], timeout, false, limit)?;
+    if !done.success {
+        return Err(invalid(format!(
+            "{program} failed ({}): {}",
+            done.status,
+            done.stderr.trim()
+        )));
+    }
+    Ok(done.stdout)
+}
+
 /// Like [`output_with`], but the program runs in its own process group and the
 /// whole group is killed if the deadline passes.
 #[cfg(unix)]
@@ -109,7 +132,7 @@ pub fn finished_group(
     env: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<Finished> {
-    run_to_end(program, args, env, timeout, true)
+    run_to_end(program, args, env, timeout, true, MAX_OUTPUT)
 }
 
 #[cfg(unix)]
@@ -120,7 +143,7 @@ fn run(
     timeout: Duration,
     group: bool,
 ) -> Result<String> {
-    let done = run_to_end(program, args, env, timeout, group)?;
+    let done = run_to_end(program, args, env, timeout, group, MAX_OUTPUT)?;
     if !done.success {
         return Err(invalid(format!(
             "{program} failed ({}): {}",
@@ -138,6 +161,7 @@ fn run_to_end(
     env: &[(&str, &str)],
     timeout: Duration,
     group: bool,
+    limit: usize,
 ) -> Result<Finished> {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
@@ -174,10 +198,10 @@ fn run_to_end(
     let (mut out_done, mut err_done) = (false, false);
     let status = loop {
         if !out_done {
-            out_done = drain(&mut stdout, &mut out)?;
+            out_done = drain(&mut stdout, &mut out, limit)?;
         }
         if !err_done {
-            err_done = drain(&mut stderr, &mut err)?;
+            err_done = drain(&mut stderr, &mut err, MAX_OUTPUT)?;
         }
         if let Some(status) = child.child.try_wait()?
             && out_done
@@ -229,6 +253,16 @@ pub fn output_group(
     timeout: Duration,
 ) -> Result<String> {
     output_with(program, args, env, timeout)
+}
+
+#[cfg(not(unix))]
+pub fn output_up_to(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    _limit: usize,
+) -> Result<String> {
+    output_with(program, args, &[], timeout)
 }
 
 #[cfg(not(unix))]

@@ -23,6 +23,9 @@ use std::time::Duration;
 const MIN_VERSION: (u64, u64, u64) = (0, 1, 1);
 const FORMULA: &str = "cristipufu/tap/acpee";
 const STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
+/// `acpee status` carries the report of every finished task until acpee 0.4.1,
+/// so on a long run it is far larger than other output this app reads.
+const STATUS_MAX_BYTES: usize = 32 * 1_048_576;
 /// Homebrew builds acpee from source on some Macs, which takes minutes.
 const BREW_TIMEOUT: Duration = Duration::from_secs(900);
 const PREVIEW_CHARS: usize = 180;
@@ -233,53 +236,71 @@ pub fn write_private(path: &Path, body: &str) -> Result<()> {
     Ok(())
 }
 
-/// The subagents of each coordinator whose daemon has started. A coordinator
-/// without a daemon record has no subagents, so `acpee` is not run for it.
-pub fn load_workers(state_dir: &Path, coordinator_keys: &[String]) -> Vec<Subagent> {
-    let dirs: Vec<(&String, PathBuf)> = coordinator_keys
-        .iter()
-        .filter_map(|key| {
-            let dir = crate::runtime::coordinator_dir(state_dir, key).ok()?;
-            dir.join("daemon.json").is_file().then_some((key, dir))
-        })
-        .collect();
-    if dirs.is_empty() {
-        return Vec::new();
-    }
-    let Some(binary) = find() else {
-        return Vec::new();
-    };
-    let Some(program) = binary.to_str() else {
-        return Vec::new();
-    };
-    let mut workers = Vec::new();
-    for (key, dir) in dirs {
-        let dir_text = dir.to_string_lossy();
-        if let Ok(body) = process::output(
-            program,
-            &["--state-dir", dir_text.as_ref(), "status"],
-            STATUS_TIMEOUT,
-        ) {
-            workers.extend(parse_status(&body, key));
-        }
-    }
-    workers
+/// One read of each coordinator's subagents, by coordinator key. `None` means
+/// the read failed and nothing is known: `acpee` was missing for a moment (an
+/// upgrade replaces it), did not answer in time, or printed something that is
+/// not a status. That is different from a coordinator with no subagents, and a
+/// caller keeps showing what it last knew. A coordinator without a daemon
+/// record has no subagents, so `acpee` is not run for it.
+pub fn load_workers(
+    state_dir: &Path,
+    coordinator_keys: &[String],
+) -> Vec<(String, Option<Vec<Subagent>>)> {
+    load_workers_with(find().as_deref(), state_dir, coordinator_keys)
 }
 
-pub fn parse_status(body: &str, coordinator_key: &str) -> Vec<Subagent> {
-    let Ok(value) = serde_json::from_str::<Value>(body) else {
-        return Vec::new();
-    };
-    if value.get("daemon").and_then(Value::as_str) == Some("stopped") {
-        return Vec::new();
-    }
-    let Some(agents) = value.get("agents").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    agents
+/// [`load_workers`], with the `acpee` to ask, if there is one right now.
+pub fn load_workers_with(
+    binary: Option<&Path>,
+    state_dir: &Path,
+    coordinator_keys: &[String],
+) -> Vec<(String, Option<Vec<Subagent>>)> {
+    let program = binary.and_then(Path::to_str);
+    coordinator_keys
         .iter()
-        .filter_map(|card| subagent_from_card(card, coordinator_key))
+        .map(|key| {
+            let daemon = crate::runtime::coordinator_dir(state_dir, key)
+                .ok()
+                .filter(|dir| dir.join("daemon.json").is_file());
+            let Some(dir) = daemon else {
+                return (key.clone(), Some(Vec::new()));
+            };
+            let dir_text = dir.to_string_lossy();
+            let read = program.and_then(|program| {
+                process::output_up_to(
+                    program,
+                    &["--state-dir", dir_text.as_ref(), "status"],
+                    STATUS_TIMEOUT,
+                    STATUS_MAX_BYTES,
+                )
+                .ok()
+                .and_then(|body| read_status(&body, key))
+            });
+            (key.clone(), read)
+        })
         .collect()
+}
+
+/// The subagents in one `acpee status` answer. Text that is not a status
+/// gives none.
+pub fn parse_status(body: &str, coordinator_key: &str) -> Vec<Subagent> {
+    read_status(body, coordinator_key).unwrap_or_default()
+}
+
+/// The subagents in one `acpee status` answer, or `None` for text that is not
+/// a status. A stopped daemon is a status: it has no subagents.
+pub fn read_status(body: &str, coordinator_key: &str) -> Option<Vec<Subagent>> {
+    let value = serde_json::from_str::<Value>(body).ok()?;
+    if value.get("daemon").and_then(Value::as_str) == Some("stopped") {
+        return Some(Vec::new());
+    }
+    let agents = value.get("agents").and_then(Value::as_array)?;
+    Some(
+        agents
+            .iter()
+            .filter_map(|card| subagent_from_card(card, coordinator_key))
+            .collect(),
+    )
 }
 
 /// What `acpee teardown` reported, reduced to what Graveyard acts on.
@@ -552,10 +573,17 @@ pub fn stop_daemon(coordinator_dir: &Path) -> Result<()> {
         .filter(|pid| *pid > 1 && *pid <= i32::MAX as u64 && *pid != u64::from(std::process::id()))
         .ok_or_else(|| invalid("daemon.json names no usable pid, so the daemon was left running"))?
         as u32;
-    let Ok(daemon) = native::process(pid) else {
+    if native::brief(pid).is_err() {
         // The daemon already exited.
         return Ok(());
-    };
+    }
+    // It is running. If it cannot be read, that is not the same as gone: a
+    // daemon taken for gone would be left running with its subagents.
+    let daemon = native::process(pid).map_err(|error| {
+        invalid(format!(
+            "pid {pid} could not be inspected ({error}), so the daemon was left running"
+        ))
+    })?;
     if !is_coordinator_daemon(&daemon.name, &daemon.argv, coordinator_dir) {
         return Err(invalid(format!(
             "pid {pid} is not the acpee daemon for this coordinator, so it was left running"

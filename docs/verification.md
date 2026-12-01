@@ -14,7 +14,7 @@ cargo test --locked
 node --test tests/bridges.mjs
 ```
 
-- 218 Rust tests and 2 Node tests pass on macOS. Three more run against the
+- 225 Rust tests and 2 Node tests pass on macOS. Three more run against the
   real acpee and are ignored by default; see "Run against acpee". They also pass when run from
   inside a Graveyard coordinator: every test clears the ambient `GRAVEYARD_*`
   variables and uses a temporary state directory.
@@ -184,12 +184,37 @@ Codex builders under acpee 0.2.2:
   printed.
 - Upgrading acpee from 0.2.1 to 0.2.2 while the coordinator ran broke nothing.
 
+## Found after an upgrade
+
+The owner upgraded Graveyard and acpee with Homebrew while that coordinator
+ran. Homebrew deleted the versions the session host and the acpee daemon were
+started from, and macOS then reported no program path for either process.
+Graveyard treated a process without a readable path as one it could not read:
+
+- Every hook of that coordinator gave up at the session host. `status` showed
+  `Capture skipped: No such file or directory`, and the turn state stopped
+  changing at the minute of the upgrade.
+- Stopping the acpee daemon by its recorded pid took the daemon for one that
+  had exited. Closing the coordinator would have left it running.
+- While Homebrew swapped acpee, one status read failed and the subagent rows
+  disappeared until the next one.
+- `acpee status` was 406 KB by then, most of it the reports of 83 finished
+  tasks. The reader stopped at 1 MiB.
+
+The tests reproduce the first two with a program that is started and then
+deleted: reading it failed with that same error before the fix. One test runs
+a whole session whose host was started from a copy of the program, deletes the
+copy, and checks that a later hook is recorded and the session can be closed.
+The checks in "Run against acpee" were repeated with acpee 0.4.0.
+
 ## Not verified
 
 None of these was run:
 
 - Resume after a crash or a reboot with a real agent, and coordinators other
   than Claude Code.
+- That the hooks of the owner's coordinator are recorded again once this
+  version is installed. The same situation is covered by the tests above.
 - Closing a coordinator whose subagents run real agents and hold worktrees of
   many gigabytes: how long acpee takes to remove them, and how the sidebar
   reads meanwhile.

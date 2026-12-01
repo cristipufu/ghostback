@@ -454,3 +454,203 @@ fn one_coordinator_is_torn_down_by_one_process_at_a_time() {
     assert!(retire_with(Some(&acpee.path()), &dir).removable);
     assert_eq!(acpee.calls().len(), 1);
 }
+
+#[test]
+fn a_status_that_cannot_be_read_is_not_an_empty_one() {
+    use graveyard::acpee::read_status;
+    // Text that is not a status says nothing about the subagents.
+    for text in ["", "acpee: daemon busy", "[]", "{}", r#"{"error":"x"}"#] {
+        assert_eq!(read_status(text, "k"), None, "{text}");
+    }
+    // A stopped daemon and an empty list both say there are none.
+    assert_eq!(
+        read_status(r#"{"daemon":"stopped"}"#, "k"),
+        Some(Vec::new())
+    );
+    assert_eq!(read_status(r#"{"agents":[]}"#, "k"), Some(Vec::new()));
+    assert_eq!(read_status(LIVE, "k").map(|workers| workers.len()), Some(3));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_read_of_subagents_is_told_apart_from_none() {
+    use graveyard::acpee::load_workers_with;
+    use graveyard::runtime::coordinator_dir;
+    let home = tempfile::tempdir().unwrap();
+    let with_daemon = "0195f2b0-7c10-7000-8000-0000000000aa".to_owned();
+    let without = "0195f2b0-7c10-7000-8000-0000000000bb".to_owned();
+    for key in [&with_daemon, &without] {
+        std::fs::create_dir_all(coordinator_dir(home.path(), key).unwrap()).unwrap();
+    }
+    let dir = coordinator_dir(home.path(), &with_daemon).unwrap();
+    std::fs::write(dir.join("daemon.json"), "{}").unwrap();
+    let keys = [with_daemon.clone(), without.clone()];
+    let read = |acpee: Option<&FakeAcpee>| {
+        let path = acpee.map(FakeAcpee::path);
+        load_workers_with(path.as_deref(), home.path(), &keys)
+    };
+
+    // A good answer. The coordinator that never started a daemon has no
+    // subagents, and acpee is not run for it.
+    let acpee = FakeAcpee::new("0.3.0", &[(0, LIVE)]);
+    let answer = read(Some(&acpee));
+    assert_eq!(answer[0].0, with_daemon);
+    assert_eq!(answer[0].1.as_ref().map(Vec::len), Some(3));
+    assert_eq!(answer[1], (without.clone(), Some(Vec::new())));
+    assert_eq!(
+        acpee.calls(),
+        [format!("--state-dir {} status", dir.display())]
+    );
+
+    // acpee fails, prints something else, or is missing for a moment, as it
+    // is while Homebrew replaces it: nothing is known, which is not "none".
+    for acpee in [
+        FakeAcpee::new("0.3.0", &[(1, LIVE)]),
+        FakeAcpee::new("0.3.0", &[(0, "upgrading")]),
+    ] {
+        assert_eq!(read(Some(&acpee))[0].1, None);
+    }
+    let answer = read(None);
+    assert_eq!(answer[0].1, None);
+    assert_eq!(answer[1].1, Some(Vec::new()));
+
+    // A long run's status is large: every finished task with its report.
+    let padding = "x".repeat(3 * 1_048_576);
+    let large = LIVE.replacen(
+        "\"tasks\":[]",
+        &format!("\"tasks\":[{{\"outcome\":\"{padding}\"}}]"),
+        1,
+    );
+    assert!(large.len() > 3 * 1_048_576);
+    let acpee = FakeAcpee::new("0.3.0", &[(0, &large)]);
+    assert_eq!(read(Some(&acpee))[0].1.as_ref().map(Vec::len), Some(3));
+}
+
+/// A running program whose file was deleted after it started. An upgrade
+/// leaves processes like this: Homebrew removes the old version, and macOS can
+/// then no longer say what path the process runs from.
+#[cfg(target_os = "macos")]
+struct Orphan {
+    child: std::process::Child,
+    started_from: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+#[cfg(target_os = "macos")]
+impl Orphan {
+    fn start(name: &str, args: &[&str]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("main.rs");
+        std::fs::write(
+            &source,
+            "fn main() { std::thread::sleep(std::time::Duration::from_secs(120)); }",
+        )
+        .unwrap();
+        let program = dir.path().join(name);
+        let built = std::process::Command::new("rustc")
+            .arg("-o")
+            .arg(&program)
+            .arg(&source)
+            .output()
+            .expect("rustc builds the stand-in program");
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let child = std::process::Command::new(&program)
+            .args(args)
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        while graveyard::native::process(child.id()).is_err() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::fs::remove_file(&program).unwrap();
+        let orphan = Self {
+            child,
+            started_from: program,
+            _dir: dir,
+        };
+        // The condition under test is real: macOS has no path for it any more.
+        let mut path = vec![0u8; 4096];
+        // SAFETY: the buffer is writable for the length given; only this pid is read.
+        let length =
+            unsafe { libc::proc_pidpath(orphan.child.id() as i32, path.as_mut_ptr().cast(), 4096) };
+        assert!(
+            length <= 0,
+            "macOS still reports a path for a deleted program"
+        );
+        orphan
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Orphan {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_process_is_still_read_after_its_program_file_is_deleted() {
+    let orphan = Orphan::start("old-version", &["pty-host", "--id", "abc"]);
+    let pid = orphan.child.id();
+    // It is the same process as before: same key, same name, same arguments.
+    // Its path is the one it was started from, which no longer exists.
+    for process in [
+        graveyard::native::process(pid).unwrap(),
+        graveyard::capture::inspect_process(pid).unwrap(),
+    ] {
+        assert_eq!(process.pid, pid);
+        assert_eq!(process.name, "old-version");
+        assert_eq!(process.executable, orphan.started_from);
+        assert!(!process.executable.exists());
+        assert_eq!(&process.argv[1..], ["pty-host", "--id", "abc"]);
+        assert!(graveyard::native::alive(&process.key()));
+    }
+    assert_eq!(
+        graveyard::native::process_identity(pid).unwrap().executable,
+        orphan.started_from
+    );
+    // A process that is really gone is still an error, not an empty answer.
+    drop(orphan);
+    assert!(graveyard::native::process(pid).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_daemon_is_stopped_even_after_an_upgrade_deleted_its_program() {
+    use graveyard::acpee::stop_daemon;
+    use graveyard::runtime::coordinator_dir;
+    use std::os::unix::process::ExitStatusExt;
+    let root = tempfile::tempdir().unwrap();
+    let dir = coordinator_dir(root.path(), "0195f2b0-7c10-7000-8000-0000000000aa").unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    // A daemon for this coordinator, started by a version that is gone now.
+    let state = dir.to_string_lossy().into_owned();
+    let mut daemon = Orphan::start("acpee", &["--state-dir", &state, "daemon", "run"]);
+    std::fs::write(
+        dir.join("daemon.json"),
+        serde_json::json!({ "pid": daemon.child.id() }).to_string(),
+    )
+    .unwrap();
+    // It used to be taken for a daemon that had already exited, and was left
+    // running with its subagents.
+    stop_daemon(&dir).unwrap();
+    let asked = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = daemon.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            asked.elapsed() < std::time::Duration::from_secs(5),
+            "the daemon was not stopped"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(status.signal(), Some(libc::SIGTERM));
+}
