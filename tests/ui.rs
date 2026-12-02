@@ -1055,7 +1055,7 @@ fn help_confirmation_and_the_new_form_fit_32_columns() {
     assert!(!help.contains('…'), "help is cut:\n{help}");
     for line in [
         "j k  move",
-        "a    hand to the other agent",
+        "a    hand to another agent",
         "x    close and stop",
         "1-9  put in that slot",
         "q    quit",
@@ -1214,7 +1214,7 @@ fn the_demo_data_is_what_the_live_sidebar_can_show() {
     ));
 }
 
-// ---- handing a coordinator to the other agent ------------------------------
+// ---- handing a coordinator to another agent --------------------------------
 
 /// The rows of the question at the bottom of the frame, without their padding.
 fn question(text: &str, rows: usize) -> Vec<String> {
@@ -1225,47 +1225,64 @@ fn question(text: &str, rows: usize) -> Vec<String> {
         .collect()
 }
 
+fn asking(state: &AppState) -> Agent {
+    match &state.mode {
+        Mode::ConfirmHandOver { to, .. } => *to,
+        other => panic!("no hand-over question: {other:?}"),
+    }
+}
+
 #[test]
-fn a_asks_before_handing_a_coordinator_to_the_other_agent() {
+fn a_asks_which_agent_gets_the_coordinator_and_only_y_hands_it_over() {
     let mut state = state();
     let gateway = state.selected.clone().unwrap();
-    // api-gateway runs Claude and is waiting. Nothing is interrupted, and
-    // Codex has not held this session, so it starts from a note.
+    // api-gateway runs Claude and is waiting. Nothing is interrupted, and no
+    // other agent has held this session, so whichever is picked starts from a
+    // note. The first agent it can go to is chosen to begin with.
     assert!(
         press(&mut state, &[ch('a')]).is_empty(),
         "asking does nothing yet"
     );
-    assert_eq!(
-        state.mode,
-        Mode::ConfirmHandOver {
-            key: gateway.clone(),
-            to: Agent::Codex
-        }
-    );
+    assert_eq!(asking(&state), Agent::Codex);
     let (_, text) = frame(&mut state, 32, 22);
     assert_eq!(
-        question(&text, 3),
+        question(&text, 4),
         [
-            "hand api-gateway to codex?",
+            "hand api-gateway to",
+            "codex agy grok",
             "codex gets a handoff note",
-            "y hands over   any key cancels",
+            "y hands over  ←→ agent  esc",
         ],
         "{text}"
     );
-    // Any key but y keeps the agent it has.
+    // The arrows move through the agents it can go to, and round at the ends.
+    // Claude, which it runs now, and OpenCode are not among them.
+    press(&mut state, &[key(Key::Right)]);
+    assert_eq!(asking(&state), Agent::Agy);
+    let (_, text) = frame(&mut state, 32, 22);
+    assert_eq!(question(&text, 4)[2], "agy gets a handoff note", "{text}");
+    press(&mut state, &[key(Key::Right)]);
+    assert_eq!(asking(&state), Agent::Grok);
+    press(&mut state, &[key(Key::Right)]);
+    assert_eq!(asking(&state), Agent::Codex);
+    press(&mut state, &[key(Key::Left)]);
+    assert_eq!(asking(&state), Agent::Grok);
+    // Any key but y and the arrows keeps the agent it has.
     assert!(press(&mut state, &[ch('n')]).is_empty());
     assert_eq!(state.mode, Mode::Normal);
-    // y hands it over, by key.
-    let effects = press(&mut state, &[ch('a'), ch('y')]);
+    assert!(press(&mut state, &[ch('a'), key(Key::Enter)]).is_empty());
+    assert_eq!(state.mode, Mode::Normal);
+    // y hands it to the agent that is chosen, by key.
+    let effects = press(&mut state, &[ch('a'), ch('l'), ch('y')]);
     assert_eq!(
         effects,
         [Effect::HandOver {
             key: gateway,
-            to: Agent::Codex
+            to: Agent::Agy
         }]
     );
     // What the footer says while it is carried out.
-    assert_eq!(effects[0].label(), "handing to codex");
+    assert_eq!(effects[0].label(), "handing to agy");
 }
 
 #[test]
@@ -1275,22 +1292,24 @@ fn the_hand_over_question_says_what_stops_and_what_carries_over() {
     press(&mut state, &[ch('j'), ch('a')]);
     let (_, text) = frame(&mut state, 32, 22);
     assert_eq!(
-        question(&text, 5),
+        question(&text, 6),
         [
-            "hand billing to claude?",
+            "hand billing to",
+            "claude agy grok",
             "claude gets a handoff note",
             "codex is mid-turn and stops",
             "its 2 subagents keep running",
-            "y hands over   any key cancels",
+            "y hands over  ←→ agent  esc",
         ],
         "{text}"
     );
     assert!(text.lines().all(|line| text_width(line) <= 32), "{text}");
     assert!(
-        !question(&text, 5).iter().any(|row| row.contains('…')),
+        !question(&text, 6).iter().any(|row| row.contains('…')),
         "{text}"
     );
-    // An agent that held the session before picks its conversation up again.
+    // An agent that held the session before picks its conversation up again,
+    // and the line follows the agent that is chosen.
     press(&mut state, &[key(Key::Escape)]);
     let mut snapshot = state.snapshot.clone();
     snapshot.coordinators[1].held_by = vec![Agent::Claude];
@@ -1299,7 +1318,7 @@ fn the_hand_over_question_says_what_stops_and_what_carries_over() {
     press(&mut state, &[ch('a')]);
     let (_, text) = frame(&mut state, 32, 22);
     assert_eq!(
-        question(&text, 5)[1..4],
+        question(&text, 6)[2..5],
         [
             "claude resumes where it left",
             "codex is mid-turn and stops",
@@ -1307,10 +1326,28 @@ fn the_hand_over_question_says_what_stops_and_what_carries_over() {
         ],
         "{text}"
     );
+    press(&mut state, &[key(Key::Right)]);
+    let (_, text) = frame(&mut state, 32, 22);
+    assert_eq!(question(&text, 6)[2], "agy gets a handoff note", "{text}");
+    // An agent whose turns are not known may be in one, and the question says so.
+    press(&mut state, &[key(Key::Escape), ch('j'), ch('j'), ch('a')]);
+    assert_eq!(state.selected().unwrap().project, "infra-k8s");
+    let (_, text) = frame(&mut state, 32, 22);
+    assert_eq!(
+        question(&text, 5),
+        [
+            "hand infra-k8s to",
+            "claude codex agy",
+            "claude gets a handoff note",
+            "grok stops, mid-turn or not",
+            "y hands over  ←→ agent  esc",
+        ],
+        "{text}"
+    );
 }
 
 #[test]
-fn only_a_running_claude_or_codex_coordinator_is_handed_over() {
+fn only_a_running_coordinator_of_an_agent_that_reports_its_turns_is_handed_over() {
     let refused = |coordinator: Coordinator| -> String {
         let mut state = AppState::new(PathBuf::from("/"), GridLayout::Single, Agent::Claude);
         state.apply_snapshot(Snapshot {
@@ -1321,9 +1358,9 @@ fn only_a_running_claude_or_codex_coordinator_is_handed_over() {
         assert_eq!(state.mode, Mode::Normal, "no question is asked");
         state.toast.as_ref().unwrap().text.clone()
     };
-    let mut grok = row(1, "infra", Status::Idle);
-    grok.agent = Agent::Grok;
-    assert!(refused(grok).contains("only claude and codex"));
+    let mut opencode = row(1, "edge", Status::Idle);
+    opencode.agent = Agent::Opencode;
+    assert_eq!(refused(opencode), "opencode cannot be handed over yet");
     assert!(refused(row(1, "api", Status::Saved)).contains("r resumes it"));
     assert!(refused(row(1, "api", Status::Failed)).contains("r resumes it"));
     assert!(refused(row(1, "api", Status::Starting)).contains("still starting"));

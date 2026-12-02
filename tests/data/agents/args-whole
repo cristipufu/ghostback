@@ -1,0 +1,4 @@
+#!/bin/sh
+# A stand-in for an agent: it writes down what it was started with, each
+# argument whole and ended by a NUL, in the file $STAND_IN_SEEN names.
+printf '%s\0' "$@" > "$STAND_IN_SEEN"

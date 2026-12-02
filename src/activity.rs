@@ -5,7 +5,7 @@
 //! Only harnesses that report both the start and the end of a turn are trusted
 //! here; see [`reports_turns`] and [`trusted`].
 use crate::sessions::Agent;
-use crate::{Result, files, invalid};
+use crate::{Result, files, invalid, reported};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -53,7 +53,10 @@ pub struct Activity {
 /// Harnesses whose hooks can mark both ends of a turn. For the others the
 /// sidebar shows a running tool or nothing, and never claims an agent is waiting.
 pub const fn reports_turns(agent: Agent) -> bool {
-    matches!(agent, Agent::Claude | Agent::Codex)
+    matches!(
+        agent,
+        Agent::Claude | Agent::Codex | Agent::Agy | Agent::Grok
+    )
 }
 
 fn proof(state: &Path, agent: Agent) -> PathBuf {
@@ -62,10 +65,12 @@ fn proof(state: &Path, agent: Agent) -> PathBuf {
 
 /// True once this agent's word about its turns can be relied on.
 ///
-/// Claude Code's hooks are all installed together. Codex asks the person to
-/// approve each new hook, so the hook that ends a turn may not run yet. A
-/// start with no end would show the agent as working for ever, so Codex is
-/// believed only after it has reported the end of a turn at least once.
+/// Claude Code's hooks are all installed together. For the others the hook
+/// that ends a turn may not run yet: Codex asks the person to approve each new
+/// hook, Grok runs hooks only in a folder it trusts, and an agy that was
+/// already running does not have the hook. A start with no end would show the
+/// agent as working for ever, so each of them is believed only after it has
+/// reported the end of a turn at least once.
 pub fn trusted(state: &Path, agent: Agent) -> bool {
     match agent {
         Agent::Claude => true,
@@ -85,16 +90,24 @@ pub fn turn_for_event(agent: Agent, payload: &Value) -> Option<Turn> {
     if !reports_turns(agent) {
         return None;
     }
+    if reported::ends_turn(agent, payload) {
+        return Some(Turn::Waiting);
+    }
     let text = |name: &str| payload.get(name).and_then(Value::as_str).unwrap_or("");
-    match text("hook_event_name") {
+    match (agent, reported::event(payload)) {
+        // agy reports before every model call, and a new session with nothing asked yet.
+        (Agent::Agy, "PreInvocation") => Some(Turn::Working),
+        (Agent::Agy, "SessionStart") => Some(Turn::Waiting),
+        (Agent::Agy, _) => None,
         // A finished tool means a granted permission is behind the agent.
-        "UserPromptSubmit" | "PostToolUse" => Some(Turn::Working),
-        "Stop" => Some(Turn::Waiting),
+        (_, "UserPromptSubmit" | "PostToolUse") => Some(Turn::Working),
+        // Grok tells a turn that was interrupted or failed from one that finished.
+        (Agent::Grok, "StopCancelled" | "StopFailure") => Some(Turn::Waiting),
         // Compaction restarts the session in the middle of a turn.
-        "SessionStart" if text("source") != "compact" => Some(Turn::Waiting),
+        (_, "SessionStart") if text("source") != "compact" => Some(Turn::Waiting),
         // Only a request for permission or input stops a turn. The reminder that
         // the agent is idle arrives while it is already waiting.
-        "Notification"
+        (_, "Notification")
             if !matches!(text("notification_type"), "idle_prompt" | "auth_success")
                 && !text("message").contains("waiting for your input") =>
         {

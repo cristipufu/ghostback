@@ -46,6 +46,7 @@ AppleScript terminal `id`, which Ghostty exposes for its `SurfaceView` UUID.
 | `agents` | Which launch options are replayed on resume, and which runs are interactive |
 | `capture` | Reading a conversation from an agent's own registry, log, or rollout |
 | `activity` | The turn state an agent's hooks report: working, waiting, blocked |
+| `reported` | What an agent's hook says was asked and answered, in each agent's own spelling |
 | `handoff` | What ties one session's agents together: the record of prompts and answers, the conversation each agent holds, and the note an incoming agent reads |
 | `hook` | Applying one lifecycle hook payload |
 | `watch` | The capture watcher and its decision rule for sessions that ended |
@@ -176,7 +177,9 @@ only while the row still matches. A slow observer cannot undo a newer fact.
   conversation until the successor reports, and takes the successor's then, in
   the transaction that reads the claim. Any other report is a mismatch. The
   next claim on the row, of either kind, forgets the successor, so a hand-over
-  that failed cannot be completed later by accident.
+  that failed cannot be completed later by accident. A successor that is
+  running is waited for longer than a resumed agent, fifteen minutes, because
+  an agent new to a folder asks the person a question before it reports.
 - **A vanished host is never retired.** That is what a crash and a reboot look
   like, and those are the sessions to resume. A row is retired when the agent
   exited under a live host, when the host recorded the session's own end, or
@@ -196,8 +199,8 @@ only while the row still matches. A slow observer cannot undo a newer fact.
 
 ## Hand-over
 
-A coordinator is one thread of work that Claude Code and Codex can hold in
-turn. Each keeps its own conversation. What ties them together is kept as
+A coordinator is one thread of work that Claude Code, Codex, agy and Grok can
+hold in turn. Each keeps its own conversation. What ties them together is kept as
 files in the coordinator's private directory, by the `handoff` module, which
 knows nothing about processes or panes:
 
@@ -222,7 +225,20 @@ if any step fails:
 
 Only the session's own agent writes to the thread. A hook from a one-shot run
 or from an agent started inside the coordinator is refused before anything is
-recorded, by the same check that keeps it from changing the turn state.
+recorded, by the same check that keeps it from changing the turn state. So is
+a hook that belongs to another agent's configuration: Grok also runs the hooks
+it finds in Claude Code's settings.
+
+The agents spell what they report differently, and `reported` is the one
+module that knows how. agy does not put its answer in a hook. Its `Stop` names
+the transcript of its conversation, and the answer is the last model row of
+that file. The path is used only when it is a regular `.jsonl` file under a
+directory named after the conversation the same payload names, and only the
+end of the file is read.
+
+Grok's hooks are a file in the coordinator's private Grok home, written each
+time the coordinator is started or resumed. Nothing of the person's own Grok
+configuration is edited.
 
 The note is the only place the session's words go. The incoming agent's first
 prompt is one fixed sentence and the note's path, so no conversation text is on

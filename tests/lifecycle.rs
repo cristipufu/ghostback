@@ -405,6 +405,11 @@ fn a_hand_over_changes_the_saved_conversation_only_when_the_successor_reports() 
     let waiting = store.binding(KEY).unwrap().unwrap();
     assert_eq!(waiting.phase, Phase::Claim);
     assert_eq!(waiting.session, capture.session);
+    // Who the claim waits for can be read, by the sidebar and the watcher.
+    assert_eq!(
+        store.successor(KEY).unwrap(),
+        Some(successor(Agent::Codex, None))
+    );
     // It starts a new conversation, so the first one it reports is taken.
     let theirs = reported(&root, Agent::Codex, 2, "301:4000000");
     assert_eq!(store.capture(&theirs).unwrap(), CaptureOutcome::Stored);
@@ -413,6 +418,7 @@ fn a_hand_over_changes_the_saved_conversation_only_when_the_successor_reports() 
     assert_eq!(now.session, theirs.session);
     assert_eq!(now.owner_key, "301:4000000");
     assert_eq!(now.claimant, "");
+    assert_eq!(store.successor(KEY).unwrap(), None);
     // From here it is an ordinary session of that agent.
     assert_eq!(store.capture(&theirs).unwrap(), CaptureOutcome::Unchanged);
     assert_eq!(store.claim(KEY, LAUNCHER).unwrap(), Decision::Launch);
@@ -511,8 +517,10 @@ fn a_state_file_from_before_hand_overs_gains_what_they_need() {
         db().pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap()
     };
-    // A file written by an earlier build has no place for a successor.
+    // A file written by an earlier build has no place for a successor, and
+    // reading one from it finds none.
     assert_eq!(tables("successors"), 0);
+    assert_eq!(store.successor(KEY).unwrap(), None);
     let before = version();
     store
         .hand_over(KEY, LAUNCHER, &successor(Agent::Codex, None))

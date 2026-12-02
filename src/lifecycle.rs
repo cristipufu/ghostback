@@ -150,7 +150,12 @@ pub(crate) const SUCCESSORS: &str = "
 /// The successor the claim on `key` waits for, if it names one.
 fn successor(tx: &rusqlite::Transaction<'_>, key: &str) -> Result<Option<Successor>> {
     tx.execute_batch(SUCCESSORS)?;
-    let row = tx
+    read_successor(tx, key)
+}
+
+/// Reads the successor of `key` from a store that has the table.
+fn read_successor(db: &rusqlite::Connection, key: &str) -> Result<Option<Successor>> {
+    let row = db
         .query_row(
             "SELECT agent,session_id FROM successors WHERE terminal_key=?1",
             [key],
@@ -415,6 +420,24 @@ impl Store {
         }
         tx.commit()?;
         Ok(CaptureOutcome::Stored)
+    }
+
+    /// The agent the claim on `key` waits for, when a person handed the
+    /// session to another agent and that agent has not reported yet.
+    pub fn successor(&self, key: &str) -> Result<Option<Successor>> {
+        let Some(db) = self.connect(false)? else {
+            return Ok(None);
+        };
+        // A store that never saw a hand-over has no place for one.
+        let known: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='successors')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !known {
+            return Ok(None);
+        }
+        read_successor(&db, &canonical_terminal_key(key))
     }
 
     /// Takes the exclusive right to resume `key`. Only one caller gets `Launch`.

@@ -14,7 +14,7 @@ cargo test --locked
 node --test tests/bridges.mjs
 ```
 
-- 253 Rust tests and 2 Node tests pass on macOS. Four more run against the
+- 260 Rust tests and 2 Node tests pass on macOS. Four more run against the
   real acpee and are ignored by default; see "Run against acpee". They also pass when run from
   inside a Graveyard coordinator: every test clears the ambient `GRAVEYARD_*`
   variables and uses a temporary state directory.
@@ -165,7 +165,13 @@ message gave acpee's reason, and the directory stayed with that worktree in it.
 ## Handing a coordinator over
 
 What the tests run, with real session hosts and a stand-in agent that reports
-through the real hook command under the name `claude` or `codex`:
+through the real hook command under the name of each agent, in that agent's
+own spelling:
+
+- A session goes round every agent that can hold it: Claude Code, agy, Grok,
+  Codex, and back to agy, which reopens its own conversation. Each is started
+  on its first prompt the way it takes one, and each one's prompts and answers
+  are recorded under its own conversation.
 
 - A session goes to Codex and back. Each time the outgoing agent and its host
   are gone, the incoming agent runs under a new host with the same key, and a
@@ -214,12 +220,30 @@ saved conversation, which is what a hand-over to an agent that does not come
 up is meant to do. The script now refuses to run unless both agents resolve to
 the stand-ins.
 
+Through the same scratch window, later, with all four stand-ins: Claude to
+agy, to Grok, to Codex, and back to Claude, choosing the agent in the question
+with the keys. The daemon and the four subagent processes were the same ones
+at every step, the panes did not change, and each incoming agent's own acpee
+connection was handed the four subagents.
+
 Checked against the real agents, outside Graveyard, with one-word prompts:
 
-- Claude Code 2.1.334 and Codex 0.172.0 each resume a conversation by ID with
-  a first prompt, in the same conversation.
+- Claude Code 2.1.334, Codex 0.172.0, agy 1.5.21 and Grok 2.0.5 each resume a
+  conversation by ID with a first prompt, in the same conversation. agy takes
+  the prompt as the value of `--prompt-interactive`; the others as the last
+  argument.
 - Claude Code's hooks carry the prompt and the final answer under the names
   Graveyard reads. Codex's are read from its own hook schema at that version.
+- agy's hooks, loaded from a scratch workspace, carry the conversation, the
+  prompt and the path of its transcript, and the transcript's last model row
+  is the answer. The payloads and the transcript are kept in `tests/data/agy`
+  and the tests read them.
+- Grok's hooks, loaded from a private Grok home with the sign-in linked as a
+  coordinator's is, fire in a headless and in an interactive session, carry
+  the prompt and the final answer, and report one more stop at session end.
+  Those payloads are kept in `tests/data/grok`. In an interactive session
+  Grok asks whether to trust the folder first, and reports nothing before the
+  answer.
 
 ## Checked by hand
 
@@ -276,10 +300,12 @@ The checks in "Run against acpee" were repeated with acpee 0.4.0.
 
 None of these was run:
 
-- A hand-over between the real Claude Code and the real Codex, through
-  Graveyard, from the first prompt to the incoming agent acting on its note.
-  Each piece was checked against the real agents by itself; the whole was run
-  with stand-in agents.
+- A hand-over between real agents, through Graveyard, from the first prompt
+  to the incoming agent acting on its note. Each piece was checked against
+  each of the four real agents by itself; the whole was run with stand-in
+  agents.
+- That agy and Grok show `◆` after a real turn in a coordinator. The events
+  that decide it were seen from the real agents; the sidebar was not.
 - That Codex runs the `Stop` hook once it is approved, and sends the final
   answer in it. Loading an unapproved hook for a test needs Codex's own flag
   for bypassing that approval, which was not used.

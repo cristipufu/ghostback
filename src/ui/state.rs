@@ -520,6 +520,16 @@ impl AppState {
                     self.quit = true;
                     None
                 }
+                Event::Key(Key::Right | Key::Tab | Key::Char('l')) => {
+                    let to = self.another_successor(&key, to, 1);
+                    self.mode = Mode::ConfirmHandOver { key, to };
+                    None
+                }
+                Event::Key(Key::Left | Key::Char('h')) => {
+                    let to = self.another_successor(&key, to, -1);
+                    self.mode = Mode::ConfirmHandOver { key, to };
+                    None
+                }
                 // Anything but an explicit yes keeps the agent it has.
                 Event::Key(_) => None,
                 _ => {
@@ -537,6 +547,20 @@ impl AppState {
                 None
             }
         }
+    }
+
+    /// The agent `step` places after `to` among those the coordinator `key` can
+    /// be handed to, going round at the ends.
+    fn another_successor(&self, key: &str, to: Agent, step: isize) -> Agent {
+        let Some(from) = self.snapshot.find(key).map(|coordinator| coordinator.agent) else {
+            return to;
+        };
+        let choices = handoff::successors(from);
+        let Some(at) = choices.iter().position(|agent| *agent == to) else {
+            return to;
+        };
+        let count = choices.len() as isize;
+        choices[((at as isize + step).rem_euclid(count)) as usize]
     }
 
     fn handle_normal(&mut self, event: Event, hit: impl Fn(u16) -> Option<Hit>) -> Option<Effect> {
@@ -752,14 +776,19 @@ impl AppState {
     }
 }
 
-/// The agent this coordinator can be handed to now, or why it cannot be.
-fn successor(coordinator: &Coordinator) -> Result<Agent, &'static str> {
-    let to = handoff::counterpart(coordinator.agent)
-        .ok_or("only claude and codex can be handed over for now")?;
+/// The agent a hand-over of this coordinator starts on, or why it cannot be
+/// handed over now. The question then lets the person pick another.
+fn successor(coordinator: &Coordinator) -> Result<Agent, String> {
+    let to = handoff::successors(coordinator.agent)
+        .first()
+        .copied()
+        .ok_or_else(|| format!("{} cannot be handed over yet", coordinator.agent.name()))?;
     match coordinator.status {
         Status::Waiting | Status::Working | Status::Idle => Ok(to),
-        Status::Starting => Err("it is still starting"),
-        Status::Failed | Status::Exited | Status::Saved => Err("it is not running. r resumes it."),
+        Status::Starting => Err("it is still starting".to_owned()),
+        Status::Failed | Status::Exited | Status::Saved => {
+            Err("it is not running. r resumes it.".to_owned())
+        }
     }
 }
 

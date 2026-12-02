@@ -254,6 +254,45 @@ fn agy_named_hook_collision_is_not_overwritten() {
 }
 
 #[test]
+fn agy_reports_the_end_of_a_turn_and_an_older_entry_gains_that_hook() {
+    let handler = json!([{"type": "command", "command": "managed", "timeout": 10}]);
+    let wanted = json!({"graveyard": {
+        "description": "Managed by Graveyard",
+        "SessionStart": handler,
+        "PreInvocation": handler,
+        "Stop": handler,
+    }});
+    assert_eq!(
+        parsed(&merge_hook("{}", "agy", "managed", false).unwrap()),
+        wanted
+    );
+    // The entry an earlier version wrote had no Stop. It is Graveyard's own,
+    // so it is brought up to date, and what a person keeps beside it stays.
+    let earlier = json!({
+        "lint": {"PostToolUse": [{"matcher": "*", "hooks": [{"command": "./lint.sh"}]}]},
+        "graveyard": {
+            "description": "Managed by Graveyard",
+            "SessionStart": handler,
+            "PreInvocation": handler,
+        },
+    });
+    let upgraded = parsed(&merge_hook(&earlier.to_string(), "agy", "managed", false).unwrap());
+    assert_eq!(upgraded["graveyard"], wanted["graveyard"]);
+    assert_eq!(upgraded["lint"], earlier["lint"]);
+    // Up to date already: the file is left byte for byte as it is.
+    let current = merge_hook("{}", "agy", "managed", false).unwrap();
+    assert_eq!(
+        merge_hook(&current, "agy", "managed", false).unwrap(),
+        current
+    );
+    // Removal takes the whole entry out, whichever version wrote it.
+    for installed in [earlier.to_string(), wanted.to_string()] {
+        let removed = parsed(&merge_hook(&installed, "agy", "managed", true).unwrap());
+        assert!(removed.get("graveyard").is_none(), "{removed}");
+    }
+}
+
+#[test]
 fn uninstall_preserves_a_replaced_agy_hook() {
     let value =
         r#"{"graveyard":{"description":"someone else","SessionStart":[{"command":"other"}]}}"#;

@@ -35,8 +35,8 @@ pub enum Handed {
 
 /// Why this coordinator cannot be handed to `to` right now, if it cannot.
 fn obstacle(state_dir: &Path, binding: &Binding, to: Agent) -> Option<&'static str> {
-    if handoff::counterpart(binding.session.agent) != Some(to) {
-        return Some("a coordinator can be handed between claude and codex for now");
+    if !handoff::successors(binding.session.agent).contains(&to) {
+        return Some("a coordinator can be handed between claude, codex, agy and grok");
     }
     let running = binding.phase == Phase::Active
         && pty::live_pty(state_dir, &binding.session.terminal_key).is_some()

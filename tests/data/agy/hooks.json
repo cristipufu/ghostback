@@ -1,0 +1,122 @@
+{
+ "first": {
+  "SessionStart": {
+   "artifactDirectoryPath": "/Users/you/.gemini/antigravity-cli/brain/6af67f62-94d2-44d5-a241-ca9755d3d99f",
+   "conversationId": "6af67f62-94d2-44d5-a241-ca9755d3d99f",
+   "cwd": "/tmp/scratch/agy-work",
+   "hookEventName": "SessionStart",
+   "lastUserInput": "Reply with the single word: ok",
+   "modelName": "gemini-4-carbon-high",
+   "rootConversationId": "6af67f62-94d2-44d5-a241-ca9755d3d99f",
+   "transcriptPath": "/Users/you/.gemini/antigravity-cli/brain/6af67f62-94d2-44d5-a241-ca9755d3d99f/.system_generated/logs/transcript_full.jsonl",
+   "workspacePaths": [
+    "/tmp/scratch/agy-work",
+    "/tmp/scratch/agy-ws"
+   ]
+  },
+  "PreInvocation": {
+   "artifactDirectoryPath": "/Users/you/.gemini/antigravity-cli/brain/6af67f62-94d2-44d5-a241-ca9755d3d99f",
+   "conversationId": "6af67f62-94d2-44d5-a241-ca9755d3d99f",
+   "cwd": "/tmp/scratch/agy-work",
+   "hookEventName": "PreInvocation",
+   "initialNumSteps": 1,
+   "invocationNum": 0,
+   "lastUserInput": "Reply with the single word: ok",
+   "modelName": "gemini-4-carbon-high",
+   "rootConversationId": "6af67f62-94d2-44d5-a241-ca9755d3d99f",
+   "transcriptPath": "/Users/you/.gemini/antigravity-cli/brain/6af67f62-94d2-44d5-a241-ca9755d3d99f/.system_generated/logs/transcript_full.jsonl",
+   "workspacePaths": [
+    "/tmp/scratch/agy-work",
+    "/tmp/scratch/agy-ws"
+   ]
+  },
+  "PostInvocation": {
+   "artifactDirectoryPath": "/Users/you/.gemini/antigravity-cli/brain/6af67f62-94d2-44d5-a241-ca9755d3d99f",
+   "conversationId": "6af67f62-94d2-44d5-a241-ca9755d3d99f",
+   "cwd": "/tmp/scratch/agy-work",
+   "hookEventName": "PostInvocation",
+   "initialNumSteps": 1,
+   "invocationNum": 0,
+   "lastUserInput": "Reply with the single word: ok",
+   "modelName": "gemini-4-carbon-high",
+   "rootConversationId": "6af67f62-94d2-44d5-a241-ca9755d3d99f",
+   "transcriptPath": "/Users/you/.gemini/antigravity-cli/brain/6af67f62-94d2-44d5-a241-ca9755d3d99f/.system_generated/logs/transcript_full.jsonl",
+   "workspacePaths": [
+    "/tmp/scratch/agy-work",
+    "/tmp/scratch/agy-ws"
+   ]
+  },
+  "Stop": {
+   "artifactDirectoryPath": "/Users/you/.gemini/antigravity-cli/brain/6af67f62-94d2-44d5-a241-ca9755d3d99f",
+   "continuationActive": false,
+   "conversationId": "6af67f62-94d2-44d5-a241-ca9755d3d99f",
+   "cwd": "/tmp/scratch/agy-work",
+   "error": "",
+   "executionNum": 0,
+   "fullyIdle": true,
+   "hookEventName": "Stop",
+   "lastUserInput": "Reply with the single word: ok",
+   "modelName": "gemini-4-carbon-high",
+   "rootConversationId": "6af67f62-94d2-44d5-a241-ca9755d3d99f",
+   "terminationReason": "NO_TOOL_CALL",
+   "transcriptPath": "/Users/you/.gemini/antigravity-cli/brain/6af67f62-94d2-44d5-a241-ca9755d3d99f/.system_generated/logs/transcript_full.jsonl",
+   "workspacePaths": [
+    "/tmp/scratch/agy-work",
+    "/tmp/scratch/agy-ws"
+   ]
+  }
+ },
+ "resumed": {
+  "PreInvocation": {
+   "artifactDirectoryPath": "/Users/you/.gemini/antigravity-cli/brain/6af67f62-94d2-44d5-a241-ca9755d3d99f",
+   "conversationId": "6af67f62-94d2-44d5-a241-ca9755d3d99f",
+   "cwd": "/tmp/scratch/agy-work",
+   "hookEventName": "PreInvocation",
+   "initialNumSteps": 3,
+   "invocationNum": 0,
+   "lastUserInput": "Reply with the single word: again",
+   "modelName": "gemini-4-carbon-high",
+   "rootConversationId": "6af67f62-94d2-44d5-a241-ca9755d3d99f",
+   "transcriptPath": "/Users/you/.gemini/antigravity-cli/brain/6af67f62-94d2-44d5-a241-ca9755d3d99f/.system_generated/logs/transcript_full.jsonl",
+   "workspacePaths": [
+    "/tmp/scratch/agy-work",
+    "/tmp/scratch/agy-ws"
+   ]
+  },
+  "PostInvocation": {
+   "artifactDirectoryPath": "/Users/you/.gemini/antigravity-cli/brain/6af67f62-94d2-44d5-a241-ca9755d3d99f",
+   "conversationId": "6af67f62-94d2-44d5-a241-ca9755d3d99f",
+   "cwd": "/tmp/scratch/agy-work",
+   "hookEventName": "PostInvocation",
+   "initialNumSteps": 3,
+   "invocationNum": 0,
+   "lastUserInput": "Reply with the single word: again",
+   "modelName": "gemini-4-carbon-high",
+   "rootConversationId": "6af67f62-94d2-44d5-a241-ca9755d3d99f",
+   "transcriptPath": "/Users/you/.gemini/antigravity-cli/brain/6af67f62-94d2-44d5-a241-ca9755d3d99f/.system_generated/logs/transcript_full.jsonl",
+   "workspacePaths": [
+    "/tmp/scratch/agy-work",
+    "/tmp/scratch/agy-ws"
+   ]
+  },
+  "Stop": {
+   "artifactDirectoryPath": "/Users/you/.gemini/antigravity-cli/brain/6af67f62-94d2-44d5-a241-ca9755d3d99f",
+   "continuationActive": false,
+   "conversationId": "6af67f62-94d2-44d5-a241-ca9755d3d99f",
+   "cwd": "/tmp/scratch/agy-work",
+   "error": "",
+   "executionNum": 0,
+   "fullyIdle": true,
+   "hookEventName": "Stop",
+   "lastUserInput": "Reply with the single word: again",
+   "modelName": "gemini-4-carbon-high",
+   "rootConversationId": "6af67f62-94d2-44d5-a241-ca9755d3d99f",
+   "terminationReason": "NO_TOOL_CALL",
+   "transcriptPath": "/Users/you/.gemini/antigravity-cli/brain/6af67f62-94d2-44d5-a241-ca9755d3d99f/.system_generated/logs/transcript_full.jsonl",
+   "workspacePaths": [
+    "/tmp/scratch/agy-work",
+    "/tmp/scratch/agy-ws"
+   ]
+  }
+ }
+}

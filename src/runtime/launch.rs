@@ -72,7 +72,7 @@ impl Launch {
         let endpoint = acpee::endpoint(acpee, &dir);
         acpee::write_private(&dir.join("mcp.json"), &acpee::mcp_servers_json(&endpoint)?)?;
         match self.agent {
-            Agent::Grok => prepare_grok_home(&dir, &endpoint)?,
+            Agent::Grok => prepare_grok_home(&dir, &endpoint, state_dir)?,
             Agent::Agy => prepare_agy_workspace(&dir, &endpoint)?,
             Agent::Opencode => {
                 acpee::write_private(&dir.join("INSTRUCTIONS.md"), INSTRUCTIONS)?;
@@ -86,9 +86,9 @@ impl Launch {
     ///
     /// It runs the agent with this coordinator's wiring under `shell`, and leaves
     /// a shell behind when the agent exits. With `resume` it reopens that exact
-    /// conversation. With `prompt` the agent starts on that prompt; it is the
-    /// last argument, where each agent takes a first prompt, and is never
-    /// saved as a launch option.
+    /// conversation. With `prompt` the agent starts on that prompt. It comes
+    /// last, the way each agent takes a first prompt, and is never saved as a
+    /// launch option.
     pub fn command(
         &self,
         state_dir: &Path,
@@ -134,7 +134,7 @@ impl Launch {
             {
                 return Err(invalid("a first prompt must be one line of plain text"));
             }
-            argv.push(prompt.to_owned());
+            argv.extend(first_prompt(self.agent, prompt));
         }
 
         let cwd = self
@@ -171,6 +171,16 @@ impl Launch {
             shell.flags,
             shell_quote(&inner)
         ))
+    }
+}
+
+/// The arguments that start an agent on a first prompt and leave it running.
+fn first_prompt(agent: Agent, prompt: &str) -> Vec<String> {
+    match agent {
+        // These two name it. A bare argument is not a prompt to them.
+        Agent::Agy => vec!["--prompt-interactive".to_owned(), prompt.to_owned()],
+        Agent::Opencode => vec!["--prompt".to_owned(), prompt.to_owned()],
+        Agent::Claude | Agent::Codex | Agent::Grok => vec![prompt.to_owned()],
     }
 }
 
@@ -312,11 +322,35 @@ fn prepare_agy_workspace(dir: &Path, endpoint: &Endpoint) -> Result<()> {
     )
 }
 
-/// Grok reads its MCP servers from its home, so a coordinator gets a private
-/// one: the person's config plus the acpee table, and a link to their sign-in.
-fn prepare_grok_home(dir: &Path, endpoint: &Endpoint) -> Result<()> {
+/// The hooks a Grok coordinator reports through. Grok reads hook files from
+/// its home, and a coordinator's home is its own, so nothing of the person's
+/// is edited. `StopCancelled` is how Grok reports a turn that was interrupted.
+fn grok_hooks(state_dir: &Path) -> String {
+    let binary = crate::install::installed_binary(state_dir)
+        .or_else(|| std::env::current_exe().ok())
+        .unwrap_or_else(|| PathBuf::from("graveyard"));
+    let command = crate::install::hook_command(&binary, state_dir, Agent::Grok.name());
+    let group = json!([{"hooks": [{"type": "command", "command": command, "timeout": 10}]}]);
+    json!({"hooks": {
+        "SessionStart": group,
+        "UserPromptSubmit": group,
+        "Stop": group,
+        "StopCancelled": group,
+    }})
+    .to_string()
+}
+
+/// Grok reads its MCP servers and its hooks from its home, so a coordinator
+/// gets a private one: the person's config plus the acpee table, Graveyard's
+/// hooks, and a link to their sign-in.
+fn prepare_grok_home(dir: &Path, endpoint: &Endpoint, state_dir: &Path) -> Result<()> {
     let home = dir.join("grok-home");
     files::private_dir(&home)?;
+    files::private_dir(&home.join("hooks"))?;
+    acpee::write_private(
+        &home.join("hooks").join("graveyard.json"),
+        &grok_hooks(state_dir),
+    )?;
     let mut body = String::new();
     if let Some(user_home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
         let user_grok = PathBuf::from(user_home).join(".grok");

@@ -2,6 +2,23 @@
 
 Each section becomes the notes of that release.
 
+## 0.2.1
+
+**New**
+
+- A coordinator can be handed to agy and to Grok, and from them, as well as between Claude Code and Codex. <kbd>a</kbd> now asks which agent gets it: <kbd>←</kbd> and <kbd>→</kbd> choose, <kbd>y</kbd> hands it over.
+- agy and Grok coordinators show `◆` when they are waiting for you, once they have reported the end of a turn.
+
+**Changed**
+
+- A hand-over waits up to fifteen minutes for the incoming agent while that agent is running. An agent that is new to a folder first asks whether you trust it, and reports nothing until you answer.
+- Prompts and final answers are now also kept for agy and Grok coordinators, in the coordinator's private directory, for the hand-over note.
+- Grok coordinators report through hooks in their own private Grok home. Your Grok configuration is not edited.
+
+**Fixed**
+
+- Grok also runs the hooks it finds in Claude Code's settings. Graveyard's Claude hook firing inside a Grok coordinator is no longer recorded as a skipped capture.
+
 ## 0.2.0
 
 **New**

@@ -101,19 +101,21 @@ The title line shows how many coordinators are waiting, and `u` jumps to the
 next one. When a coordinator starts waiting, Graveyard asks Ghostty to post a
 notification.
 
-Waiting is reported by the agent itself. Claude Code and Codex report the start
-and the end of each turn, so they show `◆` and an age. Codex asks you to
-approve each hook, so it is believed only once it has reported the end of a
-turn; until then it shows a running tool or `·`, like the agents that do not
-report the end of a turn at all. The sidebar does not guess.
+Waiting is reported by the agent itself. Claude Code, Codex, agy and Grok
+report the start and the end of each turn, so they show `◆` and an age. All
+but Claude Code are believed only once they have reported the end of a turn:
+Codex asks you to approve each hook, Grok runs hooks only in a folder you told
+it to trust, and an agy that was already running when you upgraded does not
+have the hook yet. Until then they show a running tool or `·`, as OpenCode
+always does. The sidebar does not guess.
 
-## Hand a coordinator to the other agent
+## Hand a coordinator to another agent
 
-`a` hands the selected coordinator from Claude Code to Codex, or from Codex to
-Claude Code. It asks first, and only `y` confirms. The question says whether
-the other agent picks up a conversation it already has in this session or
-starts from a note, whether the current agent is in the middle of a turn, and
-how many subagents keep running.
+`a` hands the selected coordinator to another agent: Claude Code, Codex, agy
+or Grok. It asks first. `←` and `→` choose the agent, and only `y` confirms.
+The question says whether that agent picks up a conversation it already has in
+this session or starts from a note, whether the current agent is in the middle
+of a turn, and how many subagents keep running.
 
 On `y`:
 
@@ -128,22 +130,24 @@ On `y`:
   changed, and what the subagents are doing.
 
 The row shows `handing to codex` until the incoming agent reports its
-conversation. If it never does, for example because that agent is not
-installed or not signed in, the row fails with the reason after a short wait,
+conversation. An agent that is new to the folder may first ask you something
+in its pane, such as whether to trust the folder. Graveyard waits fifteen
+minutes for a running agent to report. If it never does, for example because
+that agent is not installed or not signed in, the row fails with the reason,
 and `r` resumes the agent and conversation the session had before. If the
 incoming agent is still running in the pane, `r` asks you to exit it first.
 Nothing is lost by a hand-over that fails.
 
-To write that note, Graveyard records each prompt you give a Claude Code or
-Codex coordinator and each final answer, in the coordinator's private
+To write that note, Graveyard records each prompt you give a coordinator of
+one of those four agents and each final answer, in the coordinator's private
 directory: `coordinators/<session>/thread.jsonl` in Graveyard's state
 directory. Tool calls and intermediate output are not recorded. The file is
 readable by your account only, never leaves the machine, and is deleted with
 the directory when you close the coordinator. The notes are kept beside it in
 `handoff/`.
 
-Handing over works between Claude Code and Codex. The other agents do not
-report what a hand-over needs.
+OpenCode is not handed to or from. Its bridge reports which session you
+selected, not what was said in it.
 
 ## Close a coordinator
 

@@ -9,6 +9,7 @@ use graveyard::handoff::note::{self, Member, Note};
 use graveyard::handoff::seats::{self, Seat};
 use graveyard::handoff::thread::{self, Entry, Kind, Said};
 use graveyard::handoff::{self, repository};
+use graveyard::reported;
 use graveyard::runtime::{Launch, ResumeTarget, Shell};
 use graveyard::sessions::{Agent, SessionId};
 use std::path::{Path, PathBuf};
@@ -452,20 +453,25 @@ fn the_repository_section_says_what_was_committed_since_and_what_is_not() {
 
 /// Runs a launch command with stand-ins for the agents first on PATH, and
 /// returns the arguments the agent was started with, each one whole.
+///
+/// Each agent's name is a link to a script that is checked in. A script
+/// written here and run at once fails on Linux with "Text file busy" when
+/// another test forks while the file is still open for writing.
 fn started_with(root: &TempDir, agent: Agent, command: &str) -> Vec<String> {
-    use std::os::unix::fs::PermissionsExt;
     let bin = root.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let seen = root.path().join("seen");
     let _ = std::fs::remove_file(&seen);
-    for name in ["claude", "codex"] {
-        let stub = bin.join(name);
-        let script = format!("#!/bin/sh\nprintf '%s\\0' \"$@\" > '{}'\n", seen.display());
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let stand_in = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/agents/args-whole");
+    for name in ["claude", "codex", "agy", "grok"] {
+        let name = bin.join(name);
+        if name.symlink_metadata().is_err() {
+            std::os::unix::fs::symlink(&stand_in, name).unwrap();
+        }
     }
     let status = Command::new("/bin/sh")
         .args(["-c", command])
+        .env("STAND_IN_SEEN", &seen)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -498,7 +504,7 @@ fn the_incoming_agent_starts_on_the_prompt_and_never_keeps_it_as_an_option() {
         .join(&key)
         .join("handoff/001-to-codex.md");
     let prompt = handoff::first_prompt(Agent::Claude, &note);
-    for agent in [Agent::Claude, Agent::Codex] {
+    for agent in [Agent::Claude, Agent::Codex, Agent::Agy, Agent::Grok] {
         let launch = Launch::new(key.clone(), agent, root.path().to_path_buf());
         let id = SessionId::new(agent, CLAUDE_ID).unwrap();
         let saved = vec!["--model".to_owned(), "a model".to_owned()];
@@ -517,6 +523,10 @@ fn the_incoming_agent_starts_on_the_prompt_and_never_keeps_it_as_an_option() {
             // path intact through two layers of quoting.
             assert_eq!(argv.last().unwrap(), &prompt, "{agent} {command}");
             assert!(interactive(agent, &argv), "{agent} {argv:?}");
+            // agy takes a first prompt as the value of a flag. To the others
+            // it is the bare last argument.
+            let named = argv[argv.len() - 2] == "--prompt-interactive";
+            assert_eq!(named, agent == Agent::Agy, "{agent} {argv:?}");
             // What is saved for a later resume has the person's options and
             // neither the prompt nor the conversation it was started on.
             let kept = replay_options(agent, &argv).unwrap();
@@ -532,7 +542,12 @@ fn the_incoming_agent_starts_on_the_prompt_and_never_keeps_it_as_an_option() {
                 );
                 let at = argv.iter().position(|arg| arg == CLAUDE_ID).unwrap();
                 assert_eq!(argv[at - 1], agent.resume_flag(), "{argv:?}");
-                assert_eq!(at, argv.len() - 2, "the prompt follows the conversation");
+                let after = if agent == Agent::Agy { 3 } else { 2 };
+                assert_eq!(
+                    at,
+                    argv.len() - after,
+                    "the prompt follows the conversation"
+                );
             } else {
                 assert!(!argv.iter().any(|arg| arg == CLAUDE_ID), "{argv:?}");
             }
@@ -550,12 +565,177 @@ fn the_incoming_agent_starts_on_the_prompt_and_never_keeps_it_as_an_option() {
 }
 
 #[test]
-fn a_coordinator_is_handed_between_claude_and_codex_only() {
-    assert_eq!(handoff::counterpart(Agent::Claude), Some(Agent::Codex));
-    assert_eq!(handoff::counterpart(Agent::Codex), Some(Agent::Claude));
-    for agent in [Agent::Agy, Agent::Grok, Agent::Opencode] {
-        assert_eq!(handoff::counterpart(agent), None);
-        assert!(!handoff::supports(agent));
+fn a_coordinator_is_handed_among_the_agents_that_report_their_turns() {
+    use Agent::{Agy, Claude, Codex, Grok, Opencode};
+    // In the order the sidebar lists agents, and never to itself.
+    assert_eq!(handoff::successors(Claude), [Codex, Agy, Grok]);
+    assert_eq!(handoff::successors(Codex), [Claude, Agy, Grok]);
+    assert_eq!(handoff::successors(Agy), [Claude, Codex, Grok]);
+    assert_eq!(handoff::successors(Grok), [Claude, Codex, Agy]);
+    // OpenCode reports the session a person selected, not what was said in it.
+    assert!(handoff::successors(Opencode).is_empty());
+    assert!(!handoff::supports(Opencode));
+    for agent in [Claude, Codex, Agy, Grok] {
+        assert!(handoff::supports(agent));
+        assert!(!handoff::successors(agent).contains(&Opencode));
     }
-    assert!(handoff::supports(Agent::Claude) && handoff::supports(Agent::Codex));
+}
+
+// ---- what each agent's hooks report -----------------------------------------
+
+/// Payloads agy 1.5.21 sent for a first turn and for a later one that resumed
+/// the conversation, and the transcript those turns left.
+fn agy_sent() -> serde_json::Value {
+    serde_json::from_str(include_str!("data/agy/hooks.json")).unwrap()
+}
+
+/// The transcript agy wrote, placed where its hooks would name it: under a
+/// directory called after the conversation. Returns the path.
+fn agy_transcript(root: &Path, conversation: &str, rows: &str) -> PathBuf {
+    let logs = root.join("brain").join(conversation).join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let path = logs.join("transcript_full.jsonl");
+    std::fs::write(&path, rows).unwrap();
+    path
+}
+
+#[test]
+fn agy_names_the_prompt_in_every_event_and_keeps_its_answer_in_its_transcript() {
+    let sent = agy_sent();
+    let transcript = include_str!("data/agy/transcript_full.jsonl");
+    let conversation = sent["first"]["Stop"]["conversationId"].as_str().unwrap();
+    let dir = TempDir::new().unwrap();
+    // The prompt is taken once a turn: from the first model call, numbered zero.
+    assert_eq!(
+        reported::prompt(Agent::Agy, &sent["first"]["PreInvocation"]),
+        Some("Reply with the single word: ok")
+    );
+    assert_eq!(
+        reported::prompt(Agent::Agy, &sent["resumed"]["PreInvocation"]),
+        Some("Reply with the single word: again")
+    );
+    let mut later = sent["first"]["PreInvocation"].clone();
+    later["invocationNum"] = 1.into();
+    for not_a_start in [
+        &later,
+        &sent["first"]["PostInvocation"],
+        &sent["first"]["Stop"],
+    ] {
+        assert_eq!(reported::prompt(Agent::Agy, not_a_start), None);
+    }
+    // The answer is the model's last row of the transcript the Stop names.
+    let whole = agy_transcript(dir.path(), conversation, transcript);
+    let mut stop = sent["resumed"]["Stop"].clone();
+    stop["transcriptPath"] = whole.to_str().unwrap().into();
+    assert!(reported::ends_turn(Agent::Agy, &stop));
+    assert_eq!(
+        reported::answer(Agent::Agy, &stop).as_deref(),
+        Some("again")
+    );
+    // After the first turn only its own answer was there.
+    let first_turn: String = transcript
+        .lines()
+        .take(2)
+        .map(|row| format!("{row}\n"))
+        .collect();
+    std::fs::write(&whole, &first_turn).unwrap();
+    assert_eq!(reported::answer(Agent::Agy, &stop).as_deref(), Some("ok"));
+    // A turn that ended with no reply has none: the earlier one is not its answer.
+    let unanswered = format!("{first_turn}{}\n", transcript.lines().nth(2).unwrap());
+    std::fs::write(&whole, unanswered).unwrap();
+    assert_eq!(reported::answer(Agent::Agy, &stop), None);
+    // Only the end of a long transcript is read, and a row cut by that is skipped.
+    let filler = transcript.lines().next().unwrap();
+    let long: String = std::iter::repeat_n(format!("{filler}\n"), 4000)
+        .chain([transcript.to_owned()])
+        .collect();
+    assert!(long.len() > 1024 * 1024);
+    std::fs::write(&whole, long).unwrap();
+    assert_eq!(
+        reported::answer(Agent::Agy, &stop).as_deref(),
+        Some("again")
+    );
+}
+
+#[test]
+fn an_agy_transcript_is_read_only_where_its_own_hook_can_name_it() {
+    let sent = agy_sent();
+    let transcript = include_str!("data/agy/transcript_full.jsonl");
+    let conversation = sent["first"]["Stop"]["conversationId"].as_str().unwrap();
+    let dir = TempDir::new().unwrap();
+    let real = agy_transcript(dir.path(), conversation, transcript);
+    let answer_at = |path: &Path| {
+        let mut stop = sent["first"]["Stop"].clone();
+        stop["transcriptPath"] = path.to_str().unwrap().into();
+        reported::answer(Agent::Agy, &stop)
+    };
+    assert_eq!(answer_at(&real).as_deref(), Some("again"));
+    // A file that is not under that conversation's directory.
+    let elsewhere = agy_transcript(dir.path(), "another-conversation", transcript);
+    assert_eq!(answer_at(&elsewhere), None);
+    // A link in its place, a path that is not absolute, and a file of another kind.
+    let linked = dir
+        .path()
+        .join("brain")
+        .join(conversation)
+        .join("logs/linked.jsonl");
+    std::os::unix::fs::symlink(&real, &linked).unwrap();
+    assert_eq!(answer_at(&linked), None);
+    assert_eq!(answer_at(Path::new("brain/x/transcript_full.jsonl")), None);
+    let other = real.with_extension("txt");
+    std::fs::copy(&real, &other).unwrap();
+    assert_eq!(answer_at(&other), None);
+    assert_eq!(answer_at(&real.with_file_name("missing.jsonl")), None);
+}
+
+#[test]
+fn grok_reports_as_claude_code_does_with_a_stop_of_its_own_at_session_end() {
+    // The payloads Grok 2.0.5 sent for one turn of a session, in order.
+    let sent: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("data/grok/hooks.json")).unwrap();
+    let named: Vec<&str> = sent.iter().map(reported::event).collect();
+    assert_eq!(
+        named,
+        [
+            "SessionStart",
+            "UserPromptSubmit",
+            "Stop",
+            "SessionEnd",
+            "Stop"
+        ]
+    );
+    assert_eq!(
+        reported::prompt(Agent::Grok, &sent[1]),
+        Some("Reply with the single word: ok")
+    );
+    assert!(reported::ends_turn(Agent::Grok, &sent[2]));
+    assert_eq!(
+        reported::answer(Agent::Grok, &sent[2]).as_deref(),
+        Some("ok")
+    );
+    // The stop Grok reports when the session itself ends is not the end of a turn.
+    assert!(!reported::ends_turn(Agent::Grok, &sent[4]));
+    assert_eq!(reported::answer(Agent::Grok, &sent[4]), None);
+    for other in [&sent[0], &sent[3]] {
+        assert!(!reported::ends_turn(Agent::Grok, other));
+        assert_eq!(reported::prompt(Agent::Grok, other), None);
+    }
+}
+
+#[test]
+fn claude_code_and_codex_name_the_prompt_and_the_answer_alike() {
+    let asked = serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": "add tests"});
+    let done = serde_json::json!({"hook_event_name": "Stop", "last_assistant_message": "Added."});
+    let empty = serde_json::json!({"hook_event_name": "Stop", "last_assistant_message": "  "});
+    for agent in [Agent::Claude, Agent::Codex] {
+        assert_eq!(reported::prompt(agent, &asked), Some("add tests"));
+        assert_eq!(reported::prompt(agent, &done), None);
+        assert_eq!(reported::answer(agent, &done).as_deref(), Some("Added."));
+        assert_eq!(reported::answer(agent, &asked), None);
+        assert_eq!(reported::answer(agent, &empty), None, "nothing was said");
+        assert!(reported::ends_turn(agent, &empty));
+    }
+    // OpenCode's bridge reports the session a person selected, and no turns.
+    assert_eq!(reported::prompt(Agent::Opencode, &asked), None);
+    assert!(!reported::ends_turn(Agent::Opencode, &done));
 }

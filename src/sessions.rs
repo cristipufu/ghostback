@@ -399,11 +399,6 @@ pub fn hook_session(
     if object.get("hook_event_name").and_then(|v| v.as_str()) == Some("SessionEnd") {
         return Err(invalid("SessionEnd events cannot register a conversation"));
     }
-    if agent == Agent::Grok {
-        return Err(invalid(
-            "Grok is captured through its process registry; it does not use lifecycle hooks",
-        ));
-    }
     let (id, cwd) = if agent == Agent::Agy {
         (
             object.get("conversationId").and_then(|v| v.as_str()),

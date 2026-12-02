@@ -171,6 +171,17 @@ pub fn sweep_temporaries(folder: &Path, older_than: std::time::Duration) {
     }
 }
 
+/// The last `limit` bytes of a file, or all of it when it is shorter.
+pub fn read_tail(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = fs::File::open(path)?;
+    let length = file.metadata()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(limit)))?;
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Adds `line` to a file only this account can read, creating it if needed.
 ///
 /// The line goes down in one write, so two processes that finish together do

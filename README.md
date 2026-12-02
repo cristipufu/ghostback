@@ -53,7 +53,7 @@ Tell the coordinator what you want:
 - **Second opinions.** Advisors read the same checkout in parallel and report back in one answer.<br>
   <sub>"Audit this repo for security holes. Ask Claude, Codex and Grok separately, then merge what they find."</sub>
 - **Many repos.** One coordinator per project, all in one list. <kbd>u</kbd> jumps to the next one that needs you.
-- **Change agents mid-session.** Out of quota, or want another model on it? <kbd>a</kbd> hands a coordinator from Claude Code to Codex or back. The team keeps working, and the incoming agent gets a note with what it missed.
+- **Change agents mid-session.** Out of quota, or want another model on it? <kbd>a</kbd> hands a coordinator between Claude Code, Codex, agy and Grok. The team keeps working, and the incoming agent gets a note with what it missed.
 
 Each subagent shows its role, what it is doing right now, and the agent, model and effort it runs with.
 
@@ -66,7 +66,7 @@ Each subagent shows its role, what it is doing right now, and the agent, model a
 | <kbd>1</kbd> – <kbd>9</kbd> | Put it in that slot directly |
 | <kbd>h</kbd> | Hide its pane. It keeps running |
 | <kbd>u</kbd> | Next one that needs you |
-| <kbd>a</kbd> | Hand it to the other agent, Claude Code or Codex. Its subagents keep running |
+| <kbd>a</kbd> | Hand it to another agent: Claude Code, Codex, agy or Grok. Its subagents keep running |
 | <kbd>m</kbd> | Grid: `1×1` `1×2` `2×1` `2×2` `3×3` `4×4` |
 | <kbd>r</kbd> | Resume a saved or failed one |
 | <kbd>x</kbd> | Close it and stop the agent |

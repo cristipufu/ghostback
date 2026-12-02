@@ -11,7 +11,7 @@ use crate::runtime::Launch;
 use crate::sessions::{Agent, Store, hook_session, unselected};
 use crate::{
     FaultKind, Result, activity, capture, enroll, handoff, invalid, is_fault, lifecycle, native,
-    runtime_env,
+    reported, runtime_env,
 };
 use serde_json::Value;
 use std::io::Read;
@@ -89,24 +89,25 @@ pub fn run(store: &Store, agent: Agent, input: impl Read, mode: Mode) -> Result<
     }
 }
 
+/// Events that say how a turn is going. They do not name a conversation to save.
+const TURN_EVENTS: [&str; 6] = [
+    "Stop",
+    "StopCancelled",
+    "StopFailure",
+    "Notification",
+    "SessionEnd",
+    "PostToolUse",
+];
+
 /// Applies one payload for a managed session.
 fn apply(store: &Store, agent: Agent, payload: &Value, identity: &Identity) -> Result<()> {
-    let event = payload
-        .get("hook_event_name")
-        .and_then(Value::as_str)
-        .unwrap_or("");
     // An agent's word about its turns counts once it has reported the end of
     // one. Until then a start with no end would read as working for ever.
-    let turn = activity::turn_for_event(agent, payload)
-        .filter(|_| event == "Stop" || activity::trusted(&store.directory, agent));
-    if matches!(
-        event,
-        "Stop" | "Notification" | "SessionEnd" | "PostToolUse"
-    ) {
-        // These say how the turn is going. They do not name a conversation to save.
-        let answer = Some(text(payload, "last_assistant_message"))
-            .filter(|answer| event == "Stop" && !answer.trim().is_empty());
-        return report_turn(store, agent, payload, identity, turn, answer);
+    let turn = activity::turn_for_event(agent, payload).filter(|_| {
+        reported::ends_turn(agent, payload) || activity::trusted(&store.directory, agent)
+    });
+    if TURN_EVENTS.contains(&reported::event(payload)) {
+        return report_turn(store, agent, payload, identity, turn);
     }
     let cleared = unselected(agent, payload)?;
     let tick = if agent == Agent::Opencode {
@@ -147,6 +148,7 @@ fn apply(store: &Store, agent: Agent, payload: &Value, identity: &Identity) -> R
     if let Some(launch) = Launch::load(&store.directory, &identity.key) {
         session.cwd = launch.cwd;
     }
+    let conversation = session.session_id.clone();
     let shell = native::shell_ancestor(&owner)?;
     let outcome = store.capture_observed(
         &Capture {
@@ -161,34 +163,30 @@ fn apply(store: &Store, agent: Agent, payload: &Value, identity: &Identity) -> R
     if outcome == CaptureOutcome::Mismatch {
         return Err(lifecycle::mismatch());
     }
-    if outcome.captured()
-        && let Some(turn) = turn
-    {
-        activity::record(&store.directory, &identity.key, turn, note(payload))?;
-    }
-    if outcome.captured() && event == "UserPromptSubmit" {
-        remember(
-            store,
-            identity,
-            Said {
-                agent,
-                conversation: text(payload, "session_id"),
-                kind: Kind::Prompt,
-                text: text(payload, "prompt"),
-            },
-        );
+    if outcome.captured() {
+        if let Some(turn) = turn {
+            activity::record(&store.directory, &identity.key, turn, note(payload))?;
+        }
+        if let Some(asked) = reported::prompt(agent, payload) {
+            remember(
+                store,
+                identity,
+                Said {
+                    agent,
+                    conversation: conversation.as_str(),
+                    kind: Kind::Prompt,
+                    text: asked,
+                },
+            );
+        }
     }
     store.health(&format!("hook.{}", agent.name()), "captured")?;
     crate::watch::request_scan(&store.directory);
     Ok(())
 }
 
-fn text<'a>(payload: &'a Value, name: &str) -> &'a str {
-    payload.get(name).and_then(Value::as_str).unwrap_or("")
-}
-
 fn note(payload: &Value) -> &str {
-    text(payload, "message")
+    payload.get("message").and_then(Value::as_str).unwrap_or("")
 }
 
 /// Adds a prompt or an answer to the coordinator's thread, for an agent a
@@ -218,14 +216,14 @@ fn report_turn(
     payload: &Value,
     identity: &Identity,
     turn: Option<activity::Turn>,
-    answer: Option<&str>,
 ) -> Result<()> {
+    let ended = reported::ends_turn(agent, payload);
     let turn = turn.filter(|turn| {
         *turn == activity::Turn::Blocked
             || activity::load(&store.directory, &identity.key).is_none_or(|now| now.turn != *turn)
     });
     // Nothing would change, so no process is inspected and the database stays closed.
-    if turn.is_none() && answer.is_none() {
+    if turn.is_none() && !ended {
         return Ok(());
     }
     let Ok(owner) = owning_agent(agent, &identity.host) else {
@@ -237,13 +235,13 @@ fn report_turn(
     else {
         return Ok(());
     };
-    if text(payload, "hook_event_name") == "Stop" {
+    if ended {
         activity::trust(&store.directory, agent);
     }
     if let Some(turn) = turn {
         activity::record(&store.directory, &identity.key, turn, note(payload))?;
     }
-    if let Some(answer) = answer {
+    if let Some(answer) = reported::answer(agent, payload) {
         remember(
             store,
             identity,
@@ -251,7 +249,7 @@ fn report_turn(
                 agent,
                 conversation: binding.session.session_id.as_str(),
                 kind: Kind::Answer,
-                text: answer,
+                text: &answer,
             },
         );
     }
@@ -265,13 +263,23 @@ fn report_turn(
 fn owning_agent(agent: Agent, host: &str) -> Result<native::Process> {
     let mut pid = native::brief(std::process::id())?.parent;
     let mut owner: Option<native::Process> = None;
+    let mut under_another = false;
     for _ in 0..32 {
         if pid <= 1 {
             break;
         }
         let process = capture::inspect_process(pid)?;
         if process.key() == host {
-            return owner.ok_or_else(|| invalid("hook has no owning interactive agent process"));
+            return owner.ok_or_else(|| {
+                if under_another {
+                    // Grok also runs the hooks it finds in Claude Code's
+                    // settings. A hook that is another agent's is not this
+                    // session's, and that is not a failure.
+                    enroll::unmanaged()
+                } else {
+                    invalid("hook has no owning interactive agent process")
+                }
+            });
         }
         let parent = process.parent;
         match capture::detect_agent(&process) {
@@ -284,7 +292,8 @@ fn owning_agent(agent: Agent, host: &str) -> Result<native::Process> {
                     return Err(enroll::unmanaged());
                 }
             }
-            _ => {}
+            Some(_) => under_another = true,
+            None => {}
         }
         pid = parent;
     }

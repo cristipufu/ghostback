@@ -20,6 +20,10 @@ use std::time::{Duration, Instant};
 const CLAIM_START_SECS: i64 = 30;
 /// A running resumed agent is given this long to confirm its conversation.
 const CLAIM_CONFIRM_SECS: i64 = 120;
+/// An agent a session was handed to is given this long. It may be new to the
+/// folder and ask the person a question first, such as whether to trust it,
+/// and it reports nothing until that is answered.
+const HANDOVER_CONFIRM_SECS: i64 = 15 * 60;
 /// A claim whose launcher died is given this long before it counts as interrupted.
 const CLAIM_ORPHAN_SECS: i64 = 10;
 /// A claim with a live launcher but no host is given this long.
@@ -43,6 +47,8 @@ pub struct Observation {
     pub claimant_alive: bool,
     /// The host recorded that the session ended by itself.
     pub exited: bool,
+    /// The claim waits for another agent than the saved one.
+    pub handed_over: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +79,12 @@ pub fn judge(seen: &Observation) -> Verdict {
         Phase::Claim => {
             if seen.host_alive {
                 if seen.agent_running {
-                    if seen.age_secs > CLAIM_CONFIRM_SECS {
+                    let patience = if seen.handed_over {
+                        HANDOVER_CONFIRM_SECS
+                    } else {
+                        CLAIM_CONFIRM_SECS
+                    };
+                    if seen.age_secs > patience {
                         Verdict::Attention(
                             "The agent is running, but its conversation could not be confirmed.",
                         )
@@ -217,6 +228,8 @@ pub fn scan_with(
             owner_alive: native::alive(&binding.owner_key),
             claimant_alive: native::alive(&binding.claimant),
             exited: runtime::resume::exited_cleanly(state_dir, key),
+            handed_over: binding.phase == Phase::Claim
+                && store.successor(key).ok().flatten().is_some(),
         });
         match verdict {
             Verdict::Keep => {}
@@ -423,6 +436,7 @@ mod tests {
             owner_alive: false,
             claimant_alive: false,
             exited: false,
+            handed_over: false,
         }
     }
 
@@ -477,6 +491,25 @@ mod tests {
             ..starting
         };
         assert!(matches!(judge(&unconfirmed), Verdict::Attention(_)));
+        // An agent a session was handed to may first ask the person whether to
+        // trust the folder. While it runs it is waited for far longer, and the
+        // wait still ends.
+        let asking = Observation {
+            handed_over: true,
+            ..unconfirmed
+        };
+        assert_eq!(judge(&asking), Verdict::Keep);
+        let never = Observation {
+            age_secs: HANDOVER_CONFIRM_SECS + 1,
+            ..asking
+        };
+        assert!(matches!(judge(&never), Verdict::Attention(_)));
+        // One that never started is not waited for any longer than a resume.
+        let absent = Observation {
+            handed_over: true,
+            ..late
+        };
+        assert!(matches!(judge(&absent), Verdict::Attention(_)));
     }
 
     #[test]

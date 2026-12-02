@@ -353,12 +353,10 @@ pub fn collect_with(
             agent: Some(agent),
             activity: reported.as_ref(),
             tool: tool.as_deref(),
-            // A claim that starts another agent than the saved one is a hand-over.
             handing_to: binding
                 .filter(|binding| binding.phase == Phase::Claim)
-                .zip(launch.as_ref())
-                .filter(|(binding, launch)| launch.agent != binding.session.agent)
-                .map(|(_, launch)| launch.agent),
+                .and_then(|_| store.successor(key).ok().flatten())
+                .map(|successor| successor.agent),
         });
         snapshot.coordinators.push(Coordinator {
             key: key.clone(),
@@ -548,7 +546,7 @@ mod tests {
         let reported = activity(Turn::Waiting, "");
         let quiet = Facts {
             activity: Some(&reported),
-            ..live(Agent::Grok)
+            ..live(Agent::Opencode)
         };
         assert_eq!(classify(&quiet).0, Status::Idle);
         // Codex reports the end of a turn. Nothing is recorded for it until

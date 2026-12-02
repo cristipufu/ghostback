@@ -879,19 +879,19 @@ fn a_refused_hand_over_says_why_and_touches_no_pane() {
     viewport(&sandbox, "g0000000001-00", &key, "/dev/ttys011");
     ctx.refresh_surfaces().unwrap();
     let before = terminal.calls().len();
-    // Claude cannot be handed to Grok. The session runs on as it was.
+    // Claude cannot be handed to OpenCode. The session runs on as it was.
     let outcome = effects::execute(
         &ctx,
         GridLayout::Single,
         &Effect::HandOver {
             key: key.clone(),
-            to: Agent::Grok,
+            to: Agent::Opencode,
         },
     );
     assert!(outcome.error);
     assert_eq!(
         outcome.message.as_deref(),
-        Some("workspace: a coordinator can be handed between claude and codex for now")
+        Some("workspace: a coordinator can be handed between claude, codex, agy and grok")
     );
     assert_eq!(terminal.calls().len(), before);
     assert!(runtime::live_pty(sandbox.state(), &key).is_some());

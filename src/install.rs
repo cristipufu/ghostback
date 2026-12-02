@@ -120,6 +120,24 @@ pub struct Options {
     pub launch: bool,
 }
 
+/// The command an agent's hook runs: this state directory's Graveyard, told
+/// which agent is reporting. It reports nothing back to the agent.
+pub fn hook_command(binary: &Path, state: &Path, agent: &str) -> String {
+    format!(
+        "{} --state-dir {} hook {agent} --quiet",
+        shell_quote(&binary.to_string_lossy()),
+        shell_quote(&state.to_string_lossy())
+    )
+}
+
+/// The Graveyard executable setup installed for this state directory, which is
+/// the one hooks should name: it stays where it is across upgrades.
+pub fn installed_binary(state: &Path) -> Option<PathBuf> {
+    let bytes = optional(&state.join("install.json")).ok()??;
+    let manifest: Manifest = serde_json::from_slice(&bytes).ok()?;
+    Some(manifest.binary)
+}
+
 /// True when this binary is already installed for `home` and no setup was interrupted.
 pub fn installation_current(home: &Path, state: &Path, source: &Path) -> Result<bool> {
     if state.join("setup-pending.json").is_file() {
@@ -284,24 +302,32 @@ pub fn merge_hook(input: &str, agent: &str, command: &str, remove: bool) -> Resu
     Ok(root.to_string())
 }
 
+/// The events hooked for agy. Two of them name the conversation. `Stop` ends
+/// a turn.
+const AGY_EVENTS: [&str; 3] = ["SessionStart", "PreInvocation", "Stop"];
+
 /// agy keys hooks by name. Graveyard owns the entry named `graveyard` only
-/// while it still carries the description and command setup wrote.
+/// while it still carries the description and command setup wrote. An entry
+/// it owns that an earlier version wrote, with fewer events, is rewritten.
 fn merge_named_hook(object: &CstObject, command: &str, remove: bool) -> Result<()> {
     let existing = object.get("graveyard");
-    let owned = existing
-        .as_ref()
-        .and_then(|prop| prop.object_value())
-        .is_some_and(|entry| {
-            string_field(&entry, "description").as_deref() == Some("Managed by Graveyard")
-                && entry.array_value("SessionStart").is_some_and(|rows| {
-                    rows.elements().iter().any(|row| {
-                        row.as_object()
-                            .and_then(|row| string_field(&row, "command"))
-                            .as_deref()
-                            == Some(command)
-                    })
+    let entry = existing.as_ref().and_then(|prop| prop.object_value());
+    let runs = |event: &str| {
+        entry
+            .as_ref()
+            .and_then(|entry| entry.array_value(event))
+            .is_some_and(|rows| {
+                rows.elements().iter().any(|row| {
+                    row.as_object()
+                        .and_then(|row| string_field(&row, "command"))
+                        .as_deref()
+                        == Some(command)
                 })
-        });
+            })
+    };
+    let owned = entry.as_ref().is_some_and(|entry| {
+        string_field(entry, "description").as_deref() == Some("Managed by Graveyard")
+    }) && runs("SessionStart");
     if remove {
         if owned && let Some(prop) = existing {
             prop.remove();
@@ -311,28 +337,25 @@ fn merge_named_hook(object: &CstObject, command: &str, remove: bool) -> Result<(
     if existing.is_some() && !owned {
         return Err(invalid("an unrelated hook is already named graveyard"));
     }
-    if owned {
+    if owned && AGY_EVENTS.iter().all(|event| runs(event)) {
         // Already installed; leave the file as it is.
         return Ok(());
     }
-    let entry = CstInputValue::Object(vec![
+    let mut fields = vec![(
+        "description".to_owned(),
+        CstInputValue::String("Managed by Graveyard".into()),
+    )];
+    fields.extend(AGY_EVENTS.iter().map(|event| {
         (
-            "description".into(),
-            CstInputValue::String("Managed by Graveyard".into()),
-        ),
-        (
-            "SessionStart".into(),
+            (*event).to_owned(),
             CstInputValue::Array(vec![hook_entry(command)]),
-        ),
-        (
-            "PreInvocation".into(),
-            CstInputValue::Array(vec![hook_entry(command)]),
-        ),
-    ]);
+        )
+    }));
+    let wanted = CstInputValue::Object(fields);
     match existing {
-        Some(prop) => prop.set_value(entry),
+        Some(prop) => prop.set_value(wanted),
         None => {
-            object.append("graveyard", entry);
+            object.append("graveyard", wanted);
         }
     }
     Ok(())
@@ -615,13 +638,7 @@ pub fn setup(options: &Options) -> Result<Vec<Planned>> {
         )?);
     }
     let agents = agent_roots(home);
-    let hook_command = |agent: &str| {
-        format!(
-            "{} --state-dir {} hook {agent} --quiet",
-            shell_quote(&binary.to_string_lossy()),
-            shell_quote(&state.to_string_lossy())
-        )
-    };
+    let hook_command = |agent: &str| hook_command(&binary, state, agent);
     for (agent, root) in &agents {
         validate_path(root)?;
         let path = match *agent {

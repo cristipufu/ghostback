@@ -70,10 +70,11 @@ pub fn wait_for(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
 /// Source of the stand-in agent. It reports through the real hook command,
 /// exactly as an agent's lifecycle hooks would, and then idles.
 ///
-/// It is the agent its file is named after: `claude` or `codex`. The
-/// conversation is the argument after `--resume` (or `resume` for Codex), or
-/// the contents of `<state>/fake-report` when that file exists, or a fixed ID
-/// per agent. After the session start it sends each event listed in
+/// It is the agent its file is named after: `claude`, `codex`, `agy` or
+/// `grok`, and it spells what it reports the way that agent does. The
+/// conversation is the argument after that agent's resume flag, or the
+/// contents of `<state>/fake-report` when that file exists, or a fixed ID per
+/// agent. After the session start it sends each event listed in
 /// `<state>/fake-script`, one per line as `Event` or `Event:message`; the
 /// message is also the prompt of a `UserPromptSubmit` and the final answer of a
 /// `Stop`. It writes its arguments to `<state>/fake-argv-<key>` and exits by
@@ -96,7 +97,7 @@ pub fn wait_for(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
 /// Named `acpee`, the same program is that daemon: it only waits.
 const AGENT_SOURCE: &str = include_str!("agent.rs");
 
-/// A directory holding the stand-in agent as `claude` and `codex`, and the
+/// A directory holding the stand-in agent under each agent's name, and the
 /// stand-in daemon as `acpee`, built once per test binary.
 pub fn agent_bin() -> &'static Path {
     static BIN: OnceLock<TempDir> = OnceLock::new();
@@ -120,7 +121,7 @@ pub fn agent_bin() -> &'static Path {
             String::from_utf8_lossy(&built.stderr)
         );
         // The same program under the other names it answers to.
-        for name in ["codex", "acpee"] {
+        for name in ["codex", "agy", "grok", "acpee"] {
             std::fs::copy(dir.path().join("claude"), dir.path().join(name)).unwrap();
         }
         dir

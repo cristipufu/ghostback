@@ -1000,11 +1000,14 @@ fn a_hand_over_that_cannot_happen_stops_nothing() {
         assert!(seats::holders(&dir).is_empty(), "{why}");
     };
     // To itself, or to an agent that cannot take a session over.
-    for to in [Agent::Claude, Agent::Grok, Agent::Opencode] {
+    for to in [Agent::Claude, Agent::Opencode] {
         let Handed::Refused(reason) = hand_over(&sandbox, to) else {
             panic!("handed to {to}");
         };
-        assert!(reason.contains("between claude and codex"), "{reason}");
+        assert!(
+            reason.contains("between claude, codex, agy and grok"),
+            "{reason}"
+        );
         untouched(to.name());
     }
     // A daemon record that names some other process. Which processes to spare
@@ -1126,4 +1129,184 @@ fn codex_is_believed_about_its_turns_once_it_reported_the_end_of_one() {
             (Kind::Prompt, "second request".to_owned()),
         ]
     );
+}
+
+// ---- every agent that can hold a session ------------------------------------
+
+const AGY_CONVERSATION: &str = "0195f2b0-7c10-7000-8000-00000000a970";
+const GROK_CONVERSATION: &str = "0195f2b0-7c10-7000-8000-000000006a0c";
+
+fn conversation_of(agent: Agent) -> &'static str {
+    match agent {
+        Agent::Claude => CONVERSATION,
+        Agent::Codex => CODEX_CONVERSATION,
+        Agent::Agy => AGY_CONVERSATION,
+        Agent::Grok => GROK_CONVERSATION,
+        Agent::Opencode => unreachable!("OpenCode holds no session here"),
+    }
+}
+
+#[test]
+fn a_session_goes_round_every_agent_that_can_hold_it() {
+    let sandbox = Sandbox::new();
+    let dir = runtime::coordinator_dir(sandbox.state(), KEY).unwrap();
+    script(
+        &sandbox,
+        "UserPromptSubmit:asked of claude\nStop:claude answered\n",
+    );
+    std::fs::write(sandbox.state().join("fake-daemon"), "").unwrap();
+    launch(&sandbox, KEY);
+    wait_for_agent(&sandbox, Agent::Claude, CONVERSATION);
+    wait_for("claude's turn", PATIENCE, || thread::read(&dir).len() == 2);
+    let team = daemon(&sandbox);
+    // Each agent in turn is new to the session: it starts a conversation of
+    // its own on a note, takes the prompt the way that agent takes one, and
+    // reports its turns in its own spelling.
+    let mut recorded = 2;
+    for (from, to) in [
+        (Agent::Claude, Agent::Agy),
+        (Agent::Agy, Agent::Grok),
+        (Agent::Grok, Agent::Codex),
+    ] {
+        script(
+            &sandbox,
+            &format!("UserPromptSubmit:asked of {to}\nStop:{to} answered\n"),
+        );
+        let Handed::Started(_) = hand_over(&sandbox, to) else {
+            panic!("the hand-over to {to} was refused");
+        };
+        wait_for_agent(&sandbox, to, conversation_of(to));
+        // The first prompt and its answer, then the scripted turn.
+        recorded += 4;
+        wait_for(&format!("{to}'s turns"), PATIENCE, || {
+            thread::read(&dir).len() == recorded
+        });
+        let entries = thread::read(&dir);
+        let said: Vec<(Agent, Kind, &str)> = entries[recorded - 4..]
+            .iter()
+            .map(|entry| (entry.agent, entry.kind, entry.text.as_str()))
+            .collect();
+        assert_eq!(said[0].0, to);
+        assert_eq!(said[0].1, Kind::Handoff, "{said:?}");
+        assert_eq!(said[1], (to, Kind::Answer, "I have read the note."));
+        assert_eq!(
+            said[2],
+            (to, Kind::Prompt, format!("asked of {to}").as_str())
+        );
+        assert_eq!(
+            said[3],
+            (to, Kind::Answer, format!("{to} answered").as_str())
+        );
+        assert!(
+            entries[recorded - 4..]
+                .iter()
+                .all(|entry| entry.conversation == conversation_of(to)),
+            "{entries:?}"
+        );
+        // It was started on the note, and on nothing it would resume.
+        let argv = started_with(&sandbox);
+        let prompt = argv.last().unwrap();
+        assert!(prompt.starts_with(graveyard::handoff::MARK), "{argv:?}");
+        assert!(!argv.iter().any(|arg| arg == to.resume_flag()), "{argv:?}");
+        if to == Agent::Agy {
+            assert_eq!(argv[argv.len() - 2], "--prompt-interactive", "{argv:?}");
+        }
+        // The note tells it what the agent before it was asked and answered.
+        let note = prompt.split('"').nth(1).unwrap();
+        let text = std::fs::read_to_string(note).unwrap();
+        assert!(text.contains(&format!("from {from}")), "{text}");
+        assert!(text.contains(&format!("> asked of {from}")), "{text}");
+        assert!(text.contains(&format!("> {from} answered")), "{text}");
+        // It reported the end of a turn, so its word about turns counts now.
+        assert!(activity::trusted(sandbox.state(), to), "{to}");
+        let snapshot = model::collect(&sandbox.store, &[], false);
+        let row = snapshot.find(KEY).unwrap();
+        assert_eq!((row.agent, row.status), (to, Status::Waiting));
+        assert!(native::alive(&team), "the daemon outlives {from}");
+    }
+    assert_eq!(
+        seats::holders(&dir),
+        [Agent::Agy, Agent::Claude, Agent::Grok]
+    );
+
+    // Back to agy, which held the session two agents ago. It reopens its own
+    // conversation, with the prompt as the value of the flag agy takes it in,
+    // and is told what Grok and Codex did, not what it did itself.
+    script(&sandbox, "");
+    let Handed::Started(_) = hand_over(&sandbox, Agent::Agy) else {
+        panic!("the hand-over back to agy was refused");
+    };
+    wait_for_agent(&sandbox, Agent::Agy, AGY_CONVERSATION);
+    let argv = started_with(&sandbox);
+    let reopened = argv.iter().position(|arg| arg == "--conversation").unwrap();
+    assert_eq!(argv[reopened + 1], AGY_CONVERSATION, "{argv:?}");
+    assert_eq!(argv[reopened + 2], "--prompt-interactive", "{argv:?}");
+    assert_eq!(reopened + 3, argv.len() - 1, "{argv:?}");
+    let note = argv.last().unwrap().split('"').nth(1).unwrap().to_owned();
+    let text = std::fs::read_to_string(note).unwrap();
+    assert!(text.contains("You held this session before."), "{text}");
+    assert!(
+        text.contains("> asked of grok") && text.contains("> codex answered"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("asked of agy") && !text.contains("asked of claude"),
+        "{text}"
+    );
+    assert!(native::alive(&team));
+    native::signal(&team, libc::SIGKILL);
+}
+
+#[test]
+fn a_grok_coordinator_reports_through_hooks_in_its_own_home() {
+    let sandbox = Sandbox::new();
+    let dir = runtime::coordinator_dir(sandbox.state(), KEY).unwrap();
+    // Grok also runs the hooks it finds in Claude Code's settings, so
+    // Graveyard's Claude hook fires in a Grok session too.
+    script(
+        &sandbox,
+        "claude!SessionStart\nUserPromptSubmit:asked of grok\nclaude!UserPromptSubmit:asked of grok\nStop:grok answered\n",
+    );
+    launch_as(&sandbox, KEY, Agent::Grok);
+    wait_for_agent(&sandbox, Agent::Grok, GROK_CONVERSATION);
+    let done = sandbox.state().join(format!("fake-done-{KEY}"));
+    wait_for("the scripted events", PATIENCE, || done.is_file());
+    // Its hooks are a file in the coordinator's private Grok home. Nothing of
+    // the person's own Grok configuration is edited.
+    let hooks: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("grok-home/hooks/graveyard.json")).unwrap())
+            .unwrap();
+    for event in ["SessionStart", "UserPromptSubmit", "Stop", "StopCancelled"] {
+        let command = hooks["hooks"][event][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no {event} hook: {hooks}"));
+        assert!(command.ends_with(" hook grok --quiet"), "{command}");
+        assert!(
+            command.contains(sandbox.state().to_str().unwrap()),
+            "{command}"
+        );
+    }
+    assert_eq!(hooks["hooks"].as_object().unwrap().len(), 4);
+    // The turn is recorded once, by Grok's own hook. The Claude hook that
+    // fired beside it belongs to another agent: it records nothing, and it is
+    // not reported as a failure either.
+    let said: Vec<(Kind, String)> = thread::read(&dir)
+        .into_iter()
+        .map(|entry| (entry.kind, entry.text))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (Kind::Prompt, "asked of grok".to_owned()),
+            (Kind::Answer, "grok answered".to_owned()),
+        ]
+    );
+    let health = sandbox.store.health_status().unwrap();
+    assert_eq!(
+        health.get("hook.grok").map(String::as_str),
+        Some("captured")
+    );
+    assert!(!health.contains_key("hook.claude"), "{health:?}");
+    let row = model::collect(&sandbox.store, &[], false);
+    assert_eq!(row.find(KEY).unwrap().status, Status::Waiting);
 }

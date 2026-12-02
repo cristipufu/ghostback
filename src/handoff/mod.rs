@@ -34,20 +34,23 @@ pub const MARK: &str = "[Graveyard handoff]";
 
 const NOTES: &str = "handoff";
 
-/// True for the agents a coordinator can be handed between. Both report each
-/// prompt and each final answer through their hooks, and both take a first
+/// True for the agents a coordinator can be handed between. Each reports its
+/// prompts and its final answers through its hooks, and each takes a first
 /// prompt together with a resume.
 pub const fn supports(agent: Agent) -> bool {
-    matches!(agent, Agent::Claude | Agent::Codex)
+    matches!(
+        agent,
+        Agent::Claude | Agent::Codex | Agent::Agy | Agent::Grok
+    )
 }
 
-/// The agent a coordinator held by `from` can be handed to.
-pub const fn counterpart(from: Agent) -> Option<Agent> {
-    match from {
-        Agent::Claude => Some(Agent::Codex),
-        Agent::Codex => Some(Agent::Claude),
-        Agent::Agy | Agent::Grok | Agent::Opencode => None,
-    }
+/// The agents a coordinator held by `from` can be handed to, in the order the
+/// sidebar lists agents.
+pub fn successors(from: Agent) -> Vec<Agent> {
+    Agent::ALL
+        .into_iter()
+        .filter(|agent| supports(from) && supports(*agent) && *agent != from)
+        .collect()
 }
 
 /// Saves a note in `dir` and returns where it is. Notes are numbered and

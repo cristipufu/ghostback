@@ -8,6 +8,7 @@ use super::model::{Coordinator, Status};
 use super::state::{AppState, Loss, Mode, NewForm};
 use crate::acpee::Subagent;
 use crate::activity;
+use crate::handoff;
 use crate::sessions::Agent;
 
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -32,7 +33,7 @@ const HELP: [(&str, &str); 12] = [
     ("↵", "show: pick its pane"),
     ("1-9", "put in that slot"),
     ("h", "hide the pane"),
-    ("a", "hand to the other agent"),
+    ("a", "hand to another agent"),
     ("x", "close and stop"),
     ("n", "new coordinator"),
     ("m", "grid size"),
@@ -578,38 +579,92 @@ fn close_question(state: &AppState, key: &str) -> Vec<(String, Style)> {
     rows
 }
 
+/// One row of the hand-over question.
+enum Asked {
+    Text(String, Style),
+    /// The agents the session can go to, with the chosen one lit.
+    Choice(Vec<Agent>, Agent),
+}
+
 /// The hand-over question: who gets the session, whether that agent picks up
 /// a conversation it already has, what is interrupted, and what carries over.
-fn hand_over_question(state: &AppState, key: &str, to: Agent) -> Vec<(String, Style)> {
+fn hand_over_question(state: &AppState, key: &str, to: Agent) -> Vec<Asked> {
     let asked = state.snapshot.find(key);
     let name = asked.map_or("this session", |coordinator| coordinator.project.as_str());
-    let to = to.name();
-    let mut rows = vec![(format!("hand {name} to {to}?"), Style::BOLD)];
-    let returning = asked
-        .is_some_and(|coordinator| coordinator.held_by.iter().any(|holder| holder.name() == to));
-    rows.push((
+    let choices = asked.map_or_else(
+        || vec![to],
+        |coordinator| handoff::successors(coordinator.agent),
+    );
+    let mut rows = vec![
+        Asked::Text(format!("hand {name} to"), Style::BOLD),
+        Asked::Choice(choices, to),
+    ];
+    let returning = asked.is_some_and(|coordinator| coordinator.held_by.contains(&to));
+    rows.push(Asked::Text(
         if returning {
-            format!("{to} resumes where it left")
+            format!("{} resumes where it left", to.name())
         } else {
-            format!("{to} gets a handoff note")
+            format!("{} gets a handoff note", to.name())
         },
         Style::DIM,
     ));
     if let Some(coordinator) = asked {
-        if coordinator.status == Status::Working {
-            rows.push((
-                format!("{} is mid-turn and stops", coordinator.agent.name()),
-                Style::fg(Color::YELLOW),
-            ));
+        let from = coordinator.agent.name();
+        let warning = match coordinator.status {
+            Status::Working => Some(format!("{from} is mid-turn and stops")),
+            // Its turns are not known, so it may be in one.
+            Status::Idle => Some(format!("{from} stops, mid-turn or not")),
+            _ => None,
+        };
+        if let Some(warning) = warning {
+            rows.push(Asked::Text(warning, Style::fg(Color::YELLOW)));
         }
         match coordinator.workers.len() {
             0 => {}
-            1 => rows.push(("its subagent keeps running".to_owned(), Style::DIM)),
-            count => rows.push((format!("its {count} subagents keep running"), Style::DIM)),
+            1 => rows.push(Asked::Text(
+                "its subagent keeps running".to_owned(),
+                Style::DIM,
+            )),
+            count => rows.push(Asked::Text(
+                format!("its {count} subagents keep running"),
+                Style::DIM,
+            )),
         }
     }
-    rows.push(("y hands over   any key cancels".to_owned(), Style::DIM));
+    rows.push(Asked::Text(
+        "y hands over  ←→ agent  esc".to_owned(),
+        Style::DIM,
+    ));
     rows
+}
+
+fn draw_question(rows: &[Asked], canvas: &mut Canvas) -> u16 {
+    let (width, height) = (canvas.width, canvas.height);
+    let top = height.saturating_sub(rows.len() as u16);
+    for (index, row) in rows.iter().enumerate() {
+        let y = top + index as u16;
+        match row {
+            Asked::Text(text, style) => {
+                canvas.put(1, y, width - 2, text, *style);
+            }
+            Asked::Choice(agents, chosen) => {
+                let mut x = 1;
+                for agent in agents {
+                    let name = agent.name();
+                    if x + text_width(name) as u16 > width - 1 {
+                        break;
+                    }
+                    let style = if agent == chosen {
+                        Style::BOLD.reverse()
+                    } else {
+                        Style::DIM
+                    };
+                    x += canvas.put(x, y, width - 1 - x, name, style) + 1;
+                }
+            }
+        }
+    }
+    rows.len() as u16
 }
 
 /// Draws the footer and returns how many rows it took.
@@ -642,12 +697,7 @@ fn footer(state: &AppState, canvas: &mut Canvas) -> u16 {
             2
         }
         Mode::ConfirmHandOver { key, to } => {
-            let rows = hand_over_question(state, key, *to);
-            let top = height.saturating_sub(rows.len() as u16);
-            for (index, (text, style)) in rows.iter().enumerate() {
-                canvas.put(1, top + index as u16, room, text, *style);
-            }
-            rows.len() as u16
+            draw_question(&hand_over_question(state, key, *to), canvas)
         }
         Mode::New(form) => new_form(form, canvas),
         Mode::Place { key, cursor } => place_map(state, key, *cursor, canvas),

@@ -2,7 +2,7 @@
 //! Ghostty sidebar, and resumed by exact conversation ID.
 //!
 //! Portable policy (`sessions`, `lifecycle`, `agents`, `capture`, `activity`,
-//! `handoff`) knows nothing about a terminal application. Terminal automation
+//! `reported`, `handoff`) knows nothing about a terminal application. Terminal automation
 //! lives behind [`terminal::Terminals`]; the only implementation is
 //! `terminal::ghostty`.
 
@@ -20,6 +20,7 @@ pub mod install;
 pub mod lifecycle;
 pub mod native;
 pub mod process;
+pub mod reported;
 pub mod runtime;
 pub mod runtime_env;
 pub mod sessions;

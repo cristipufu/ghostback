@@ -554,18 +554,51 @@ fn turn_events_map_to_activity_for_harnesses_that_report_both_ends() {
         Some(Turn::Working)
     );
     assert_eq!(turn(Agent::Codex, event("Stop")), Some(Turn::Waiting));
-    assert_eq!(turn(Agent::Grok, event("UserPromptSubmit")), None);
+    assert_eq!(turn(Agent::Opencode, event("UserPromptSubmit")), None);
+
+    // agy names its events in another key, reports before every model call,
+    // and has no event for a prompt. These are payloads agy 1.5.21 sent.
+    let agy: Value = serde_json::from_str(include_str!("data/agy/hooks.json")).unwrap();
+    let sent = |event: &str| agy["first"][event].clone();
+    assert_eq!(turn(Agent::Agy, sent("PreInvocation")), Some(Turn::Working));
+    assert_eq!(turn(Agent::Agy, sent("Stop")), Some(Turn::Waiting));
+    assert_eq!(turn(Agent::Agy, sent("SessionStart")), Some(Turn::Waiting));
+    assert_eq!(turn(Agent::Agy, sent("PostInvocation")), None);
+
+    // Grok spells its payloads as Claude Code does, with three differences: a
+    // turn that was interrupted or failed has its own event, and one more
+    // stop is reported when the session itself ends.
+    assert_eq!(
+        turn(Agent::Grok, event("UserPromptSubmit")),
+        Some(Turn::Working)
+    );
+    let grok_stop = |reason: &str| json!({ "hook_event_name": "Stop", "reason": reason });
+    assert_eq!(turn(Agent::Grok, event("Stop")), Some(Turn::Waiting));
+    assert_eq!(
+        turn(Agent::Grok, grok_stop("end_turn")),
+        Some(Turn::Waiting)
+    );
+    assert_eq!(turn(Agent::Grok, grok_stop("shutdown")), None);
+    assert_eq!(turn(Agent::Grok, grok_stop("channel_closed")), None);
+    for cut_short in ["StopCancelled", "StopFailure"] {
+        assert_eq!(turn(Agent::Grok, event(cut_short)), Some(Turn::Waiting));
+        assert_eq!(turn(Agent::Claude, event(cut_short)), None);
+    }
 
     let root = TempDir::new().unwrap();
-    // Codex asks the person to approve each hook, so the one that ends a turn
-    // may not run yet. Its word counts once it has reported an end.
+    // Only Claude Code's hooks are sure to be installed together. Each of the
+    // others may lack the hook that ends a turn: Codex asks the person to
+    // approve it, Grok needs to trust the folder, an agy that was already
+    // running does not have it. Their word counts once they reported an end.
     assert!(activity::trusted(root.path(), Agent::Claude));
-    assert!(!activity::trusted(root.path(), Agent::Codex));
-    activity::trust(root.path(), Agent::Codex);
-    assert!(activity::trusted(root.path(), Agent::Codex));
+    for agent in [Agent::Codex, Agent::Agy, Agent::Grok] {
+        assert!(!activity::trusted(root.path(), agent), "{agent}");
+        activity::trust(root.path(), agent);
+        assert!(activity::trusted(root.path(), agent), "{agent}");
+    }
     // An agent that cannot report turns is never trusted with them.
-    activity::trust(root.path(), Agent::Grok);
-    assert!(!activity::trusted(root.path(), Agent::Grok));
+    activity::trust(root.path(), Agent::Opencode);
+    assert!(!activity::trusted(root.path(), Agent::Opencode));
 
     let key = Uuid::from_u128(3).to_string();
     activity::record(root.path(), &key, Turn::Waiting, "").unwrap();
@@ -908,25 +941,23 @@ fn a_lifecycle_phase_round_trips_through_its_stored_text() {
 /// returns the directory and the arguments the agent was started with.
 #[cfg(unix)]
 fn run_coordinator_command(root: &TempDir, command: &str) -> (PathBuf, Vec<String>) {
-    use std::os::unix::fs::PermissionsExt;
     let bin = root.path().join("bin");
     fs::create_dir_all(&bin).unwrap();
     let seen = root.path().join("seen");
     let _ = fs::remove_file(&seen);
+    // Each agent's name is a link to a script that is checked in. A script
+    // written here and run at once fails on Linux with "Text file busy" when
+    // another test forks while the file is still open for writing.
+    let stand_in = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/agents/args-by-line");
     for agent in Agent::ALL {
-        let stub = bin.join(agent.name());
-        fs::write(
-            &stub,
-            format!(
-                "#!/bin/sh\n{{ pwd; printf '%s\\n' \"$@\"; }} > {}\n",
-                shell_quote(seen.to_str().unwrap())
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let name = bin.join(agent.name());
+        if name.symlink_metadata().is_err() {
+            std::os::unix::fs::symlink(&stand_in, name).unwrap();
+        }
     }
     let status = Command::new("/bin/sh")
         .args(["-c", command])
+        .env("STAND_IN_SEEN", &seen)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
