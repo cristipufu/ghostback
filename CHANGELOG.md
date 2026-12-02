@@ -2,6 +2,10 @@
 
 Each section becomes the notes of that release.
 
+## 0.2.2
+
+- Graveyard now installs or upgrades acpee from the Ctrl Alt Ship Homebrew tap when you start a coordinator and approve the installation.
+
 ## 0.2.1
 
 **New**

@@ -21,12 +21,12 @@ use std::time::Duration;
 
 /// Oldest `acpee` release whose stdio and status CLI this app drives.
 const MIN_VERSION: (u64, u64, u64) = (0, 1, 1);
-const FORMULA: &str = "cristipufu/tap/acpee";
+const FORMULA: &str = "ctrlaltship/tap/acpee";
 const STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
 /// `acpee status` carries the report of every finished task until acpee 0.4.1,
 /// so on a long run it is far larger than other output this app reads.
 const STATUS_MAX_BYTES: usize = 32 * 1_048_576;
-/// Homebrew builds acpee from source on some Macs, which takes minutes.
+/// Allow time to download acpee and its bundled adapters.
 const BREW_TIMEOUT: Duration = Duration::from_secs(900);
 const PREVIEW_CHARS: usize = 180;
 /// The first `acpee` that can tear its own state down.

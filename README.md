@@ -7,8 +7,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/cristipufu/graveyard/releases/latest"><img src="https://img.shields.io/github/v/release/cristipufu/graveyard?style=flat-square&label=release&labelColor=0d1322&color=6366f1" alt="Release" /></a>
-  <a href="https://github.com/cristipufu/graveyard/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/cristipufu/graveyard/ci.yml?branch=main&style=flat-square&label=ci&labelColor=0d1322&color=10b981" alt="CI" /></a>
+  <a href="https://github.com/ctrlaltship/graveyard/releases/latest"><img src="https://img.shields.io/github/v/release/ctrlaltship/graveyard?style=flat-square&label=release&labelColor=0d1322&color=6366f1" alt="Release" /></a>
+  <a href="https://github.com/ctrlaltship/graveyard/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ctrlaltship/graveyard/ci.yml?branch=main&style=flat-square&label=ci&labelColor=0d1322&color=10b981" alt="CI" /></a>
   <img src="https://img.shields.io/badge/macOS-Ghostty%201.4%2B-818cf8?style=flat-square&labelColor=0d1322" alt="macOS, Ghostty 1.4 or newer" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-94a3b8?style=flat-square&labelColor=0d1322" alt="MIT License" /></a>
 </p>
@@ -31,7 +31,7 @@
 ## Install
 
 ```sh
-brew install cristipufu/tap/graveyard
+brew install ctrlaltship/tap/graveyard
 ```
 
 Open Ghostty, run `graveyard`, press <kbd>n</kbd>.
@@ -40,7 +40,7 @@ Open Ghostty, run `graveyard`, press <kbd>n</kbd>.
 
 ## Coordinators and their builders
 
-<kbd>n</kbd> starts a **coordinator**: a normal `claude`, `codex`, `agy`, `opencode` or `grok` session with **[acpee](https://github.com/cristipufu/acpee)** wired in.
+<kbd>n</kbd> starts a **coordinator**: a normal `claude`, `codex`, `agy`, `opencode` or `grok` session with **[acpee](https://github.com/ctrlaltship/acpee)** wired in.
 
 Through acpee, the coordinator starts headless **builders**, **reviewers** and **advisors** in any of those agents. You talk to one agent. The sidebar shows the whole crew.
 
@@ -76,7 +76,7 @@ Each subagent shows its role, what it is doing right now, and the agent, model a
 
 ## Under the hood
 
-- **[acpee](https://github.com/cristipufu/acpee)** runs the subagents. Graveyard offers to install it on your first <kbd>n</kbd>.
+- **[acpee](https://github.com/ctrlaltship/acpee)** runs the subagents. Graveyard offers to install it on your first <kbd>n</kbd>.
 - Each coordinator lives in a small host process, not in its pane. That is why hiding and restarting are safe.
 - Resume uses the conversation ID the agent itself reported. Never a guess.
 - One native binary, about 3 MB. No tmux, no runtime.

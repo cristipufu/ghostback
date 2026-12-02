@@ -7,6 +7,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  HOMEBREW_FORMULA: ctrlaltship/tap/graveyard
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -21,6 +23,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Verify the documented Homebrew install
+        if: matrix.os == 'macos-26'
+        run: |
+          grep -Fx "brew install $HOMEBREW_FORMULA" README.md
+          brew install "$HOMEBREW_FORMULA"
+          brew test "$HOMEBREW_FORMULA"
       - name: Install Rust
         run: |
           rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
@@ -77,6 +85,7 @@ jobs:
       - name: Take the release notes from the changelog
         run: |
           sh scripts/release-notes.sh "${GITHUB_REF_NAME#v}" > notes.md
+          printf '\nInstall with Homebrew: `brew install %s`.\n' "$HOMEBREW_FORMULA" >> notes.md
           cat notes.md
       - name: Publish GitHub release
         env:

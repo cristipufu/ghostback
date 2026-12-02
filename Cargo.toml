@@ -1,11 +1,11 @@
 [package]
 name = "graveyard"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "A Ghostty sidebar for coordinating coding agents: detachable sessions, live status, and exact resume."
 license = "MIT"
 authors = ["cristipufu"]
-repository = "https://github.com/cristipufu/graveyard"
+repository = "https://github.com/ctrlaltship/graveyard"
 keywords = ["ghostty", "claude", "codex", "agents", "tui"]
 categories = ["command-line-utilities", "development-tools"]
 

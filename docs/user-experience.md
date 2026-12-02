@@ -3,7 +3,7 @@
 ## Open the sidebar
 
 ```sh
-brew install cristipufu/tap/graveyard
+brew install ctrlaltship/tap/graveyard
 graveyard
 ```
 
@@ -50,8 +50,8 @@ were. After 30 seconds without an answer they go, and a line under the title
 says `<project>: no answer from acpee`. They return with the next answer.
 
 Coordinators need acpee 0.1.1 or newer. If none is installed, Graveyard asks
-before running `brew install cristipufu/tap/acpee`, and the footer shows that
-it is installing. Building acpee from source can take several minutes.
+before running `brew install ctrlaltship/tap/acpee`, and the footer shows that
+it is installing.
 
 ## Arrange panes
 
