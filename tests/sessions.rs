@@ -82,6 +82,11 @@ fn a_launched_agent_is_captured_through_its_own_hook() {
     let argv = std::fs::read_to_string(sandbox.state().join(format!("fake-argv-{KEY}"))).unwrap();
     assert!(argv.contains("--mcp-config"));
     assert!(binding.options.is_empty());
+    // The hook saves the conversation, then the turn. A reader between the
+    // two writes sees a captured session whose turn is not known yet.
+    wait_for("the hook to record the turn", PATIENCE, || {
+        activity::load(sandbox.state(), KEY).is_some()
+    });
     let snapshot = model::collect(&sandbox.store, &[], false);
     let row = snapshot.find(KEY).expect("the coordinator is listed");
     assert_eq!(row.agent, Agent::Claude);

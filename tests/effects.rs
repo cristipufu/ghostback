@@ -527,6 +527,12 @@ fn hooks_still_count_after_an_upgrade_deleted_the_session_hosts_program() {
     let key = launched(&sandbox, &ctx);
     let host = runtime::live_pty(sandbox.state(), &key).unwrap();
     let host_pid = graveyard::native::key_pid(&host.host_key).unwrap();
+    // The hook saves the conversation, then the turn; wait for the second.
+    wait_for(
+        "the hook to record the turn",
+        Duration::from_secs(15),
+        || graveyard::activity::load(sandbox.state(), &key).is_some(),
+    );
     assert_eq!(
         graveyard::activity::load(sandbox.state(), &key).map(|now| now.turn),
         Some(graveyard::activity::Turn::Waiting)

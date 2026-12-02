@@ -267,8 +267,11 @@ impl Sandbox {
         let Some(meta) = runtime::live_pty(self.state(), key) else {
             return;
         };
-        graveyard::native::signal_group(&meta.child_key, libc::SIGKILL);
+        // The host goes first. One that outlives its agent, even for a moment,
+        // sees the agent end and records that the session ended by itself,
+        // which is the opposite of a crash.
         graveyard::native::signal(&meta.host_key, libc::SIGKILL);
+        graveyard::native::signal_group(&meta.child_key, libc::SIGKILL);
         wait_for(
             "the crashed host to disappear",
             Duration::from_secs(5),
