@@ -48,13 +48,13 @@ Tell the coordinator what you want:
 
 - **Build, review, merge.** One builder, one reviewer on the same files, one merge when it is approved.<br>
   <sub>"Add rate limiting to the gateway. Have Codex build it in a worktree, review it yourself, then merge."</sub>
-- **Fan out.** Each builder gets its own git worktree. One with a question shows `◆ waiting` under its coordinator.<br>
+- **Fan out.** Each builder gets its own git worktree. One with a question shows `◆` under its coordinator.<br>
   <sub>"Migrate billing to Stripe v4. Fan out three builders, one per module."</sub>
 - **Second opinions.** Advisors read the same checkout in parallel and report back in one answer.<br>
   <sub>"Audit this repo for security holes. Ask Claude, Codex and Grok separately, then merge what they find."</sub>
 - **Many repos.** One coordinator per project, all in one list. <kbd>u</kbd> jumps to the next one that needs you.
 
-Under each subagent is what it is doing right now. Select its coordinator to see the model and effort.
+Each subagent shows its role, what it is doing right now, and the agent, model and effort it runs with.
 
 ## Keys
 

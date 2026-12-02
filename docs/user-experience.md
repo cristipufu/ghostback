@@ -30,21 +30,24 @@ agent you used last.
 
 The coordinator opens in a pane to the right of the sidebar. It is a normal
 interactive session of that agent, with the acpee MCP available in that session
-only. Its subagents are headless; they appear indented under it, two lines
-each. The first line is the subagent's name, with the agent it runs in at the
-right edge when the whole name fits beside it. The second line says what it is
-doing: the tool it is running, or between tools its last thought, or
-`thinking`. A subagent that needs an answer shows `◆ waiting` there. Answer it
-in the coordinator.
+only. Its subagents are headless; they appear one step in under it, three
+lines each, laid out like the coordinator's own row:
+
+- The first line is the subagent's mark, its name, and at the right edge its
+  role: `builder`, `reviewer` or `advisor`. The marks are the coordinator's,
+  listed under "Read the list": a spinner in a turn, `·` between turns, `◆`
+  when it needs an answer. The role is what tells a builder from its reviewer,
+  so a long name is cut to make room for it.
+- The second line says what it is doing: the tool it is running, or between
+  tools its last thought, or `thinking`. A subagent that needs an answer says
+  `waiting` there. Answer it in the coordinator.
+- The third line is what it runs with: agent, model and effort. That needs
+  acpee 0.2.1 or newer; with an older one you see the agent only.
 
 The rows come from asking acpee every few seconds. When acpee does not answer,
 because it is being upgraded or the machine is busy, the rows stay as they
 were. After 30 seconds without an answer they go, and a line under the title
 says `<project>: no answer from acpee`. They return with the next answer.
-
-Select a coordinator to also see the model and effort of each subagent, on a
-dim line under it. That needs acpee 0.2.1 or newer; with an older one you see
-the agent only.
 
 Coordinators need acpee 0.1.1 or newer. If none is installed, Graveyard asks
 before running `brew install cristipufu/tap/acpee`, and the footer shows that
@@ -81,13 +84,22 @@ Rows stay in launch order. A status change never moves a row.
 | `◆` | Waiting for you, with how long |
 | spinner | In a turn, or running the tool named under it |
 | `·` | Running, nothing to report |
-| `▲` | Failed; select it to read the whole reason |
+| `▲` | Failed; the whole reason is under it |
 | `○` | Saved and not running, or the agent exited |
 
-The line under a name is the branch and what the agent is doing. The selected
-row shows that text in full. The title line shows how many coordinators are
-waiting, and `u` jumps to the next one. When a coordinator starts waiting,
-Graveyard asks Ghostty to post a notification.
+The line under a name is the branch and what the agent is doing, on one line.
+A failure's reason is the exception: it wraps, up to three lines, so it can be
+read in full.
+
+A row reads the same whether it is selected or not. Selecting one only chooses
+what `↵`, `x` and the other keys act on, so moving through the list never
+shifts a row. Only the width of the pane hides anything. Below 28 columns a
+coordinator's agent and a subagent's role go, and the line of what a subagent
+runs with gives up the agent before the model and effort.
+
+The title line shows how many coordinators are waiting, and `u` jumps to the
+next one. When a coordinator starts waiting, Graveyard asks Ghostty to post a
+notification.
 
 Waiting is reported by the agent itself. Claude Code reports the start and the
 end of each turn, so it shows `◆` and an age. The other agents do not report

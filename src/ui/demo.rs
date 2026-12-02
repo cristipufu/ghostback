@@ -50,21 +50,21 @@ fn coordinator(sample: Sample) -> Coordinator {
     }
 }
 
-/// A sample subagent: its name, the agent, model and effort it runs with, and
-/// the tool it is running, or `None` when it is waiting for an answer.
+/// A sample subagent: its name and role, the agent, model and effort it runs
+/// with, and the tool it is running, or `None` when it is waiting for an answer.
 fn worker(
     coordinator: &Coordinator,
-    name: &str,
+    (name, role): (&str, &str),
     runs: (&str, &str, &str),
     tool: Option<&str>,
 ) -> Subagent {
     let (profile, model, effort) = runs;
     Subagent {
-        id: format!("{}-{name}", coordinator.key),
+        id: format!("{}-{name}-{role}", coordinator.key),
         coordinator_key: coordinator.key.clone(),
         name: name.into(),
         profile_id: profile.into(),
-        role: "builder".into(),
+        role: role.into(),
         status: "running_turn".into(),
         cwd: coordinator.cwd.display().to_string(),
         current_tool: tool.map(str::to_owned),
@@ -89,11 +89,16 @@ pub fn snapshot() -> Snapshot {
     billing.workers = vec![
         worker(
             &billing,
-            "builder",
+            ("webhooks", "builder"),
             ("codex", "gpt-5.4", "high"),
-            Some("Edit src/auth.rs"),
+            Some("Edit src/webhooks.rs"),
         ),
-        worker(&billing, "reviewer", ("claude", "Opus 5.5", "max"), None),
+        worker(
+            &billing,
+            ("webhooks", "reviewer"),
+            ("claude", "Opus 5.5", "max"),
+            None,
+        ),
     ];
     Snapshot {
         coordinators: vec![

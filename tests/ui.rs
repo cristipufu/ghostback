@@ -125,22 +125,36 @@ fn with_subagents(workers: Vec<Subagent>) -> AppState {
     state
 }
 
+/// Where the subagent called `name` starts: the index of its first line, and
+/// that line from its mark on.
+fn subagent_row(text: &str, name: &str) -> (usize, String) {
+    text.lines()
+        .enumerate()
+        .find_map(|(index, line)| {
+            // Three columns in: the mark, a space, the name.
+            let row = line.strip_prefix("   ")?;
+            let after_mark: String = row.chars().skip(2).collect();
+            let named = after_mark == name || after_mark.starts_with(&format!("{name} "));
+            (named && !row.starts_with(' ')).then(|| (index, row.trim_end().to_owned()))
+        })
+        .unwrap_or_else(|| panic!("no row for {name}:\n{text}"))
+}
+
+/// The mark in front of the subagent called `name`.
+fn mark(text: &str, name: &str) -> char {
+    subagent_row(text, name).1.chars().next().unwrap()
+}
+
 /// The line under the subagent called `name`.
 fn under(text: &str, name: &str) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let at = lines
-        .iter()
-        .position(|line| line.contains(&format!("├ {name}")) || line.contains(&format!("└ {name}")))
-        .unwrap_or_else(|| panic!("no row for {name}:\n{text}"));
-    lines[at + 1]
-        .trim()
-        .trim_start_matches('│')
-        .trim()
-        .to_owned()
+    let (at, _) = subagent_row(text, name);
+    text.lines().nth(at + 1).unwrap().trim().to_owned()
 }
 
 #[test]
 fn the_line_under_a_subagent_says_what_it_is_doing() {
+    let mut asking = subagent("f", "running_turn", Some("cargo build"), None);
+    asking.waiting = true;
     let mut state = with_subagents(vec![
         subagent(
             "a",
@@ -152,9 +166,11 @@ fn the_line_under_a_subagent_says_what_it_is_doing() {
         subagent("c", "running_turn", None, None),
         subagent("d", "idle", None, Some("Done earlier")),
         subagent("e", "spawning", None, None),
+        asking,
+        subagent("g", "awaiting_interrupt", None, None),
+        subagent("h", "failed", None, None),
     ]);
-    // Deselect, so no model line sits between the rows: this is every coordinator's view.
-    let (_, text) = frame(&mut state, 44, 18);
+    let (_, text) = frame(&mut state, 44, 32);
     // The tool it is running wins, and it has the line to itself.
     assert_eq!(
         under(&text, "a"),
@@ -167,39 +183,106 @@ fn the_line_under_a_subagent_says_what_it_is_doing() {
     assert_eq!(under(&text, "c"), "thinking", "{text}");
     assert_eq!(under(&text, "d"), "idle", "{text}");
     assert_eq!(under(&text, "e"), "starting", "{text}");
+    // One that needs an answer says so, whatever it was running.
+    assert_eq!(under(&text, "f"), "waiting", "{text}");
+    assert_eq!(under(&text, "g"), "waiting", "{text}");
+    assert_eq!(under(&text, "h"), "failed", "{text}");
     assert!(!text.contains("running_turn"), "{text}");
+    assert!(!text.contains("awaiting_interrupt"), "{text}");
 }
 
 #[test]
-fn a_subagent_name_has_its_line() {
+fn a_subagent_has_the_marks_of_a_coordinator() {
+    let mut asking = subagent("asking", "running_turn", Some("cargo build"), None);
+    asking.waiting = true;
     let mut state = with_subagents(vec![
-        subagent(
-            "b-0.1-sign-cli-updates",
-            "running_turn",
-            Some("cargo check"),
-            None,
-        ),
-        subagent("b-0.13-query-store-probe", "running_turn", None, None),
-        subagent("b-0.99-a-name-longer-than-the-sidebar", "idle", None, None),
+        subagent("working", "running_turn", None, None),
+        subagent("starting", "spawning", None, None),
+        subagent("resting", "idle", None, None),
+        asking,
+        subagent("stuck", "awaiting_interrupt", None, None),
+        subagent("broken", "failed", None, None),
     ]);
-    let (_, text) = frame(&mut state, 34, 14);
-    let line = |name: &str| {
-        text.lines()
-            .find(|line| line.contains(name))
-            .unwrap_or_else(|| panic!("{name} is cut:\n{text}"))
-            .trim_end()
-            .to_owned()
+    let (_, text) = frame(&mut state, 34, 26);
+    // In a turn it spins, like the coordinator above it.
+    let spinner = text.lines().nth(2).unwrap().chars().nth(1).unwrap();
+    assert_eq!(mark(&text, "working"), spinner, "{text}");
+    assert_eq!(mark(&text, "starting"), spinner, "{text}");
+    // Between turns it rests. This is how "is anyone working?" is read.
+    assert_eq!(mark(&text, "resting"), '·', "{text}");
+    assert_eq!(mark(&text, "asking"), '◆', "{text}");
+    assert_eq!(mark(&text, "stuck"), '◆', "{text}");
+    assert_eq!(mark(&text, "broken"), '▲', "{text}");
+    // No tree is drawn; the step in says whose they are.
+    for branch in ['├', '│', '└'] {
+        assert!(!text.contains(branch), "{text}");
+    }
+    // The spinner moves while a subagent is in a turn, even under a
+    // coordinator that is itself at rest.
+    assert!(render::animating(&state));
+    let mut resting = with_subagents(vec![subagent("resting", "idle", None, None)]);
+    resting.snapshot.coordinators[0].status = Status::Idle;
+    assert!(!render::animating(&resting));
+    resting.snapshot.coordinators[0].workers[0].status = "running_turn".into();
+    assert!(render::animating(&resting));
+}
+
+#[test]
+fn a_subagent_shows_its_role_beside_its_name() {
+    let role = |name: &str, role: &str| {
+        let mut worker = subagent(name, "idle", None, None);
+        worker.role = role.into();
+        worker
     };
-    // A name that fits beside the agent keeps it.
-    assert!(line("b-0.1-sign-cli-updates").ends_with("codex"), "{text}");
-    // A longer one takes the agent's room and is still whole.
-    assert!(
-        !line("b-0.13-query-store-probe").contains("codex"),
+    let mut state = with_subagents(vec![
+        role("b-2.1a-error-locator-foundation", "builder"),
+        role("r-2.1a-error-locator-foundation", "reviewer"),
+        role("second-opinion", "advisor"),
+        role("b-0.99-a-name-longer-than-the-sidebar", "custom"),
+        role("from-an-acpee-that-names-no-role", "worker"),
+        role("oddly-cast", "a-role-far-too-long-to-sit-beside-a-name"),
+    ]);
+    let (_, text) = frame(&mut state, 34, 26);
+    let row = |name: &str| subagent_row(&text, name).1;
+    // Two subagents on one task differ by a letter. The role is always
+    // there to tell them apart, and the name is cut to make room for it.
+    assert_eq!(
+        row("b-2.1a-error-locato…"),
+        "· b-2.1a-error-locato… builder",
         "{text}"
     );
-    // Only a name wider than the sidebar is cut.
-    assert!(text.contains("b-0.99-a-name-longer-than-t…"), "{text}");
+    assert_eq!(
+        row("r-2.1a-error-locat…"),
+        "· r-2.1a-error-locat… reviewer",
+        "{text}"
+    );
+    assert_eq!(
+        row("second-opinion"),
+        "· second-opinion       advisor",
+        "{text}"
+    );
+    // `custom` says nothing, and neither does a missing role: the name has the line.
+    assert_eq!(
+        row("b-0.99-a-name-longer-than-t…"),
+        "· b-0.99-a-name-longer-than-t…",
+        "{text}"
+    );
+    assert_eq!(
+        row("from-an-acpee-that-names-no…"),
+        "· from-an-acpee-that-names-no…",
+        "{text}"
+    );
+    // A role too long to leave room for a name is not drawn at all.
+    assert_eq!(row("oddly-cast"), "· oddly-cast", "{text}");
     assert!(text.lines().all(|line| text_width(line) <= 34), "{text}");
+    // A pane too narrow for both keeps the name.
+    let (_, narrow) = frame(&mut state, 26, 22);
+    assert!(!narrow.contains("reviewer"), "{narrow}");
+    assert!(narrow.contains("r-2.1a-error-locato…"), "{narrow}");
+    assert!(
+        narrow.lines().all(|line| text_width(line) <= 26),
+        "{narrow}"
+    );
 }
 
 fn known(workspaces: usize, uncommitted: usize, unchecked: usize) -> Option<Teardown> {
@@ -431,8 +514,8 @@ fn many_subagents_fit_any_pane_height() {
         })
         .collect();
     let mut state = with_subagents(workers);
-    // Selected, each subagent takes three lines: 26 lines in all. Every pane
-    // height draws, from one too short for anything to one with room to spare.
+    // Each subagent takes three lines: 25 lines in all. Every pane height
+    // draws, from one too short for anything to one with room to spare.
     for height in 1..=40 {
         for width in [20, 24, 28, 34, 60] {
             let (_, text) = frame(&mut state, width, height);
@@ -861,71 +944,106 @@ fn the_sidebar_fits_a_narrow_pane_without_cutting_its_own_text() {
     // The selected row shows its slot number; hidden rows show none.
     assert!(lines[2].starts_with("▌◆ api-gateway"));
     assert!(lines[2].ends_with(" 1"));
-    // Subagents hang under their coordinator. The first line is the name and
-    // the agent it runs in; the line under it is what it is doing.
-    let builder = lines
-        .iter()
-        .position(|line| line.contains("├ builder"))
-        .unwrap_or_else(|| panic!("{text}"));
-    assert!(lines[builder].trim_end().ends_with("codex"), "{text}");
-    assert_eq!(lines[builder + 1].trim(), "│ Edit src/auth.rs", "{text}");
-    let reviewer = lines
-        .iter()
-        .position(|line| line.contains("└ reviewer"))
-        .unwrap_or_else(|| panic!("{text}"));
-    assert!(lines[reviewer].trim_end().ends_with("claude"), "{text}");
-    assert_eq!(lines[reviewer + 1].trim(), "◆ waiting", "{text}");
-    // What they run with is shown only for the selected coordinator.
-    assert!(!text.contains("gpt-5.4"));
+    // Subagents sit one step in under their coordinator, three lines each:
+    // mark, name and role; what it is doing; what it runs with. billing is
+    // not selected here, and nothing about its subagents is held back.
+    let rows: Vec<&str> = lines[6..12].iter().map(|line| line.trim_end()).collect();
+    assert_eq!(
+        rows,
+        [
+            "   ⠋ webhooks           builder",
+            "     Edit src/webhooks.rs",
+            "     codex · gpt-5.4 · high",
+            "   ◆ webhooks          reviewer",
+            "     waiting",
+            "     claude · Opus 5.5 · max",
+        ],
+        "{text}"
+    );
 }
 
 #[test]
-fn the_selected_coordinator_says_what_its_subagents_run_with() {
+fn a_row_reads_the_same_selected_or_not() {
     let mut state = state();
-    press(&mut state, &[ch('j')]);
-    let (_, text) = frame(&mut state, 33, 24);
-    let lines: Vec<&str> = text.lines().collect();
-    let builder = lines
-        .iter()
-        .position(|line| line.contains("├ builder"))
-        .unwrap();
-    assert!(lines[builder + 1].contains("│ Edit src/auth.rs"), "{text}");
-    assert!(lines[builder + 2].contains("│ gpt-5.4 · high"), "{text}");
-    let reviewer = lines
-        .iter()
-        .position(|line| line.contains("└ reviewer"))
-        .unwrap();
-    assert_eq!(lines[reviewer + 1].trim(), "◆ waiting", "{text}");
-    assert_eq!(lines[reviewer + 2].trim(), "Opus 5.5 · max", "{text}");
-    assert!(lines.iter().all(|line| text_width(line) <= 33), "{text}");
-    // A pane too narrow for everything drops the agent and keeps name and state.
-    let (_, narrow) = frame(&mut state, 24, 24);
+    // Without the selection bar, every frame is the same text: moving through
+    // the list never adds a line, removes one, or shifts a row.
+    let plain = |state: &mut AppState| frame(state, 34, 30).1.replace('▌', " ");
+    let first = plain(&mut state);
+    for _ in 0..4 {
+        press(&mut state, &[ch('j')]);
+        assert_eq!(plain(&mut state), first);
+    }
+    // A long status that is not a failure keeps to one line, cut, selected or not.
+    let mut busy = row(1, "culprit", Status::Working);
+    busy.detail = "running a command with a great many arguments to read".into();
+    let mut state = AppState::new(PathBuf::from("/"), GridLayout::Single, Agent::Claude);
+    state.apply_snapshot(Snapshot {
+        coordinators: vec![busy],
+        notices: Vec::new(),
+    });
+    let (_, text) = frame(&mut state, 34, 10);
+    assert!(
+        text.lines().nth(2).unwrap().starts_with("▌⠋ culprit"),
+        "{text}"
+    );
+    assert_eq!(
+        text.lines().nth(3).unwrap().trim_end(),
+        "▌  running a command with a grea…",
+        "{text}"
+    );
+    assert!(text.lines().nth(4).unwrap().trim().is_empty(), "{text}");
+}
+
+#[test]
+fn what_a_subagent_runs_with_gives_up_the_agent_first() {
+    let mut state = state();
+    // A pane too narrow for agent, model and effort keeps model and effort,
+    // and drops the role with the coordinator's own agent label.
+    let (_, narrow) = frame(&mut state, 24, 30);
     assert!(
         narrow.lines().all(|line| text_width(line) <= 24),
         "{narrow}"
     );
-    let row = narrow
-        .lines()
-        .find(|line| line.contains("builder"))
-        .unwrap();
-    assert!(!row.contains("codex"), "{narrow}");
+    let (builder, row) = subagent_row(&narrow, "webhooks");
+    assert_eq!(row, "⠋ webhooks", "{narrow}");
+    let lines: Vec<&str> = narrow.lines().collect();
+    assert_eq!(lines[builder + 1].trim(), "Edit src/webhooks…", "{narrow}");
+    assert_eq!(lines[builder + 2].trim(), "gpt-5.4 · high", "{narrow}");
+    assert_eq!(lines[builder + 5].trim(), "Opus 5.5 · max", "{narrow}");
+    // With only an agent known, the line says that much. With nothing known
+    // there is no line.
+    let mut bare = subagent("bare", "idle", None, None);
+    bare.profile_id = "agent".into();
+    let mut state = with_subagents(vec![subagent("known", "idle", None, None), bare]);
+    let (_, text) = frame(&mut state, 34, 12);
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    assert_eq!(
+        lines[3..8],
+        [
+            "· known                builder",
+            "idle",
+            "codex",
+            "· bare                 builder",
+            "idle"
+        ],
+        "{text}"
+    );
+    assert!(lines[8].is_empty(), "{text}");
 }
 
 #[test]
-fn the_selected_row_shows_its_whole_reason() {
+fn a_failure_shows_its_whole_reason_without_being_selected() {
     let mut state = state();
-    press(&mut state, &[ch('G')]);
+    // edge-router failed and is not the selected row. Its reason is the one
+    // text that has to be read in full, so it wraps wherever the selection is.
+    assert_eq!(state.selected().unwrap().project, "api-gateway");
     let (_, text) = frame(&mut state, 32, 22);
-    // Unselected, a long reason is one cut line. Selected, it wraps and is all there.
-    let squeezed: String = text
-        .replace('▌', " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let squeezed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         squeezed.contains("Working directory is missing. Restore it, then retry."),
         "{text}"
     );
+    assert!(!text.contains('…'), "{text}");
 }
 
 #[test]

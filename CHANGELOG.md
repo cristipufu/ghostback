@@ -2,6 +2,19 @@
 
 Each section becomes the notes of that release.
 
+## 0.1.8
+
+**New**
+
+- Each subagent shows its role at the right of its name: `builder`, `reviewer` or `advisor`. A builder and its reviewer on the same task no longer look like one subagent listed twice.
+- Each subagent has a status mark, the same ones a coordinator has: a spinner in a turn, `·` between turns, `◆` when it needs an answer. One look tells you whether anyone is working.
+
+**Changed**
+
+- A row reads the same whether it is selected or not. Every subagent shows the agent, model and effort it runs with, not only those of the selected coordinator. Moving through the list no longer shifts the rows.
+- A failed coordinator shows its whole reason without being selected. Other status text keeps to one line.
+- The tree lines beside subagents are gone. The marks take their place.
+
 ## 0.1.7
 
 **Fixed**

@@ -99,32 +99,37 @@ impl Who {
         }
     }
 
-    /// The subagents it has at `t`: name, current tool, and whether one is asking.
-    fn subagents(self, t: f64) -> Vec<(&'static str, &'static str, bool)> {
+    /// The subagents it has at `t`: name, role, current tool, and whether one
+    /// is asking.
+    fn subagents(self, t: f64) -> Vec<(&'static str, &'static str, &'static str, bool)> {
+        const BUILDER: &str = "builder";
+        const REVIEWER: &str = "reviewer";
         match self {
-            Self::Api if t < 3.0 => vec![("builder", "Edit src/rate_limit.rs", false)],
-            Self::Api if t < 6.0 => vec![("builder", "Bash cargo test", false)],
+            Self::Api if t < 3.0 => {
+                vec![("rate-limit", BUILDER, "Edit src/rate_limit.rs", false)]
+            }
+            Self::Api if t < 6.0 => vec![("rate-limit", BUILDER, "Bash cargo test", false)],
             Self::Api if (6.6..10.0).contains(&t) => {
-                vec![("reviewer", "Read src/rate_limit.rs", false)]
+                vec![("rate-limit", REVIEWER, "Read src/rate_limit.rs", false)]
             }
             Self::Api if (10.0..13.6).contains(&t) => {
-                vec![("reviewer", "Bash cargo test", false)]
+                vec![("rate-limit", REVIEWER, "Bash cargo test", false)]
             }
             Self::Billing => {
                 let mut team = vec![if t < 10.0 {
-                    ("stripe", "Edit client.rs", false)
+                    ("stripe", BUILDER, "Edit client.rs", false)
                 } else {
-                    ("stripe", "Bash cargo test", false)
+                    ("stripe", BUILDER, "Bash cargo test", false)
                 }];
                 if t < 18.0 {
-                    team.push(("invoices", "Bash cargo test", false));
+                    team.push(("invoices", BUILDER, "Bash cargo test", false));
                 }
                 team.push(if t < 4.0 {
-                    ("tax", "Read src/tax/vat.rs", false)
+                    ("tax", BUILDER, "Read src/tax/vat.rs", false)
                 } else if t < 9.5 {
-                    ("tax", "", true)
+                    ("tax", BUILDER, "", true)
                 } else {
-                    ("tax", "Edit src/tax/vat.rs", false)
+                    ("tax", BUILDER, "Edit src/tax/vat.rs", false)
                 });
                 team
             }
@@ -229,10 +234,10 @@ const REPLY: &str = "looks good. tag it and push to testflight.";
 const REPLY_TYPED: (f64, f64) = (10.0, 12.0);
 
 /// The agent, model and effort each subagent was started with.
-fn runs(name: &str) -> (&'static str, &'static str, &'static str) {
-    match name {
-        "reviewer" => ("claude", "Opus 5.5", "max"),
-        "builder" | "stripe" => ("codex", "gpt-5.4", "high"),
+fn runs(name: &str, role: &str) -> (&'static str, &'static str, &'static str) {
+    match (name, role) {
+        (_, "reviewer") => ("claude", "Opus 5.5", "max"),
+        ("rate-limit" | "stripe", _) => ("codex", "gpt-5.4", "high"),
         _ => ("codex", "gpt-5.4", "medium"),
     }
 }
@@ -277,14 +282,14 @@ fn fleet(t: f64, slots: &[Who], resumed: Option<f64>) -> Snapshot {
             let workers = who
                 .subagents(t)
                 .into_iter()
-                .map(|(name, tool, waiting)| {
-                    let (profile, model, effort) = runs(name);
+                .map(|(name, role, tool, waiting)| {
+                    let (profile, model, effort) = runs(name, role);
                     Subagent {
-                        id: format!("{key}-{name}"),
+                        id: format!("{key}-{name}-{role}"),
                         coordinator_key: key.clone(),
                         name: name.into(),
                         profile_id: profile.into(),
-                        role: "builder".into(),
+                        role: role.into(),
                         status: "running_turn".into(),
                         cwd: cwd.clone(),
                         current_tool: (!tool.is_empty()).then(|| tool.to_owned()),

@@ -6,6 +6,7 @@
 use super::canvas::{Canvas, Color, Hit, Style, text_width, truncate, truncate_start};
 use super::model::{Coordinator, Status};
 use super::state::{AppState, Loss, Mode, NewForm};
+use crate::acpee::Subagent;
 use crate::activity;
 use crate::sessions::Agent;
 
@@ -13,7 +14,18 @@ const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '�
 const MIN_WIDTH: u16 = 20;
 /// What acpee's status gives for a subagent whose profile it does not name.
 const UNKNOWN_PROFILE: &str = "agent";
+/// And for one whose role it does not name.
+const UNKNOWN_ROLE: &str = "worker";
+/// The widest role drawn beside a name. acpee's longest is `reviewer`.
+const MAX_ROLE: usize = 12;
 const MIN_HEIGHT: u16 = 6;
+/// Below this width the label at the right of a name goes: a coordinator's
+/// agent, a subagent's role.
+const LABEL_WIDTH: u16 = 28;
+/// acpee's words for a subagent's state.
+const IN_TURN: &str = "running_turn";
+const SPAWNING: &str = "spawning";
+const ASKING: &str = "awaiting_interrupt";
 
 const HELP: [(&str, &str); 11] = [
     ("j k", "move"),
@@ -75,11 +87,12 @@ pub fn next_age_change(state: &AppState) -> Option<u64> {
 pub fn animating(state: &AppState) -> bool {
     state.busy.is_some()
         || !state.loaded
-        || state
-            .snapshot
-            .coordinators
-            .iter()
-            .any(|c| matches!(c.status, Status::Working | Status::Starting))
+        || state.snapshot.coordinators.iter().any(|c| {
+            matches!(c.status, Status::Working | Status::Starting)
+                || c.workers.iter().any(|worker| {
+                    !worker.waiting && matches!(worker.status.as_str(), IN_TURN | SPAWNING)
+                })
+        })
 }
 
 /// Breaks `text` at spaces into at most `max_lines` rows of `width` columns.
@@ -111,40 +124,80 @@ fn wrap(text: &str, width: usize, max_lines: usize) -> Vec<String> {
 enum Line<'a> {
     Title(&'a Coordinator),
     Detail(&'a Coordinator, String),
-    /// A subagent's name. The flag is true for the last one.
-    Worker(&'a crate::acpee::Subagent, bool),
+    /// A subagent's mark, name and role.
+    Worker(&'a Subagent),
     /// What the subagent above is doing.
-    WorkerDoing(&'a crate::acpee::Subagent, bool),
-    /// The model and effort of the subagent above.
-    WorkerDetail(String, bool),
+    WorkerDoing(&'a Subagent),
+    /// What the subagent above runs with.
+    WorkerDetail(String),
+}
+
+/// True for a subagent that needs an answer before it goes on.
+fn worker_asks(worker: &Subagent) -> bool {
+    worker.waiting || worker.status == ASKING
+}
+
+/// A subagent's mark: the same marks, with the same meaning, as a coordinator's.
+fn worker_glyph(worker: &Subagent, tick: usize) -> (char, Style) {
+    let status = if worker_asks(worker) {
+        Status::Waiting
+    } else {
+        match worker.status.as_str() {
+            IN_TURN => Status::Working,
+            SPAWNING => Status::Starting,
+            "failed" => Status::Failed,
+            "terminated" => Status::Exited,
+            _ => Status::Idle,
+        }
+    };
+    glyph(status, tick)
+}
+
+/// The role acpee gave a subagent, when it says something. `custom` is acpee's
+/// word for "none of the others", and `worker` stands for no role at all.
+fn worker_role(worker: &Subagent) -> Option<&str> {
+    match worker.role.as_str() {
+        "" | "custom" | UNKNOWN_ROLE => None,
+        role => Some(role),
+    }
 }
 
 /// What a subagent is doing, in the most specific words there are: the tool it
 /// is running, else its last thought, else its state in plain words.
-fn worker_doing(worker: &crate::acpee::Subagent) -> String {
+fn worker_doing(worker: &Subagent) -> String {
+    if worker_asks(worker) {
+        return "waiting".to_owned();
+    }
     if let Some(tool) = &worker.current_tool {
         return tool.clone();
     }
-    let in_turn = worker.status == "running_turn";
+    let in_turn = worker.status == IN_TURN;
     if in_turn && let Some(thought) = &worker.last_line {
         return thought.clone();
     }
     match worker.status.as_str() {
-        "running_turn" => "thinking",
-        "awaiting_interrupt" => "waiting",
-        "spawning" => "starting",
+        IN_TURN => "thinking",
+        SPAWNING => "starting",
         other => other,
     }
     .to_owned()
 }
 
-/// What a subagent runs with, when acpee reported it: `model · effort`.
-fn worker_detail(worker: &crate::acpee::Subagent) -> Option<String> {
-    match (worker.model.as_deref(), worker.effort.as_deref()) {
-        (Some(model), Some(effort)) => Some(format!("{model} · {effort}")),
-        (Some(only), None) | (None, Some(only)) => Some(only.to_owned()),
-        (None, None) => None,
+/// What a subagent runs with, as far as acpee reported it: `agent · model ·
+/// effort`. In a pane too narrow for all three the agent goes first, since the
+/// model usually implies it.
+fn worker_detail(worker: &Subagent, width: usize) -> Option<String> {
+    let agent = Some(worker.profile_id.as_str()).filter(|agent| *agent != UNKNOWN_PROFILE);
+    let runs = [worker.model.as_deref(), worker.effort.as_deref()];
+    let join = |parts: &[Option<&str>]| {
+        let known: Vec<&str> = parts.iter().copied().flatten().collect();
+        (!known.is_empty()).then(|| known.join(" · "))
+    };
+    let whole = join(&[agent, runs[0], runs[1]])?;
+    if text_width(&whole) <= width {
+        return Some(whole);
     }
+    Some(join(&runs).unwrap_or(whole))
 }
 
 fn detail_text(coordinator: &Coordinator) -> String {
@@ -155,29 +208,26 @@ fn detail_text(coordinator: &Coordinator) -> String {
     }
 }
 
-/// One block per coordinator. The selected one shows its whole detail, wrapped;
-/// the others keep to one detail line so the list stays compact.
-fn lines<'a>(visible: &[&'a Coordinator], selected: Option<&str>, width: usize) -> Vec<Line<'a>> {
+/// One block per coordinator, the same whether it is selected or not: a title,
+/// one line of detail, and three lines per subagent. Only a failure takes more,
+/// because its reason has to be readable in full.
+fn lines<'a>(visible: &[&'a Coordinator], width: usize) -> Vec<Line<'a>> {
     let mut out = Vec::new();
     for coordinator in visible {
         out.push(Line::Title(coordinator));
         let detail = detail_text(coordinator);
-        if selected == Some(coordinator.key.as_str()) {
+        if coordinator.status == Status::Failed {
             for row in wrap(&detail, width, 3) {
                 out.push(Line::Detail(coordinator, row));
             }
         } else if !detail.is_empty() {
             out.push(Line::Detail(coordinator, detail));
         }
-        let last = coordinator.workers.len().saturating_sub(1);
-        for (index, worker) in coordinator.workers.iter().enumerate() {
-            out.push(Line::Worker(worker, index == last));
-            out.push(Line::WorkerDoing(worker, index == last));
-            // The selected coordinator also says what each subagent runs with.
-            if selected == Some(coordinator.key.as_str())
-                && let Some(detail) = worker_detail(worker)
-            {
-                out.push(Line::WorkerDetail(detail, index == last));
+        for worker in &coordinator.workers {
+            out.push(Line::Worker(worker));
+            out.push(Line::WorkerDoing(worker));
+            if let Some(detail) = worker_detail(worker, width.saturating_sub(2)) {
+                out.push(Line::WorkerDetail(detail));
             }
         }
     }
@@ -271,11 +321,7 @@ fn body(state: &mut AppState, canvas: &mut Canvas, top: u16, bottom: u16) {
         .iter()
         .map(|coordinator| coordinator.key.clone())
         .collect();
-    let all = lines(
-        &visible,
-        selected.as_deref(),
-        usize::from(width.saturating_sub(4)),
-    );
+    let all = lines(&visible, usize::from(width.saturating_sub(4)));
     // The lines of the selected coordinator, so scrolling can keep them on screen.
     let mut span: Option<(usize, usize)> = None;
     let mut owner: Option<&str> = None;
@@ -321,35 +367,36 @@ fn body(state: &mut AppState, canvas: &mut Canvas, top: u16, bottom: u16) {
                 canvas.put(3, y, width.saturating_sub(4), text, style);
                 canvas.hit_row(y, Hit::Coordinator(coordinator.key.clone()));
             }
-            Line::Worker(worker, last) => {
-                let branch = if *last { "└" } else { "├" };
-                canvas.put(3, y, 1, branch, Style::DIM);
-                // The name has the line. The agent it runs in sits at the
-                // right edge, like a coordinator's, when the whole name fits
-                // beside it.
-                let room = width.saturating_sub(6);
-                let label = text_width(&worker.profile_id) as u16;
-                let beside = text_width(&worker.name) as u16 + 1 + label <= room;
-                if beside && width >= 28 && worker.profile_id != UNKNOWN_PROFILE {
-                    canvas.put_right(width - 1, y, label, &worker.profile_id, Style::DIM);
+            Line::Worker(worker) => {
+                // Laid out like a coordinator's title, one step in: its mark,
+                // its name, and at the right edge its role. The role is what
+                // tells a builder from its reviewer, so the name makes room.
+                let (mark, mark_style) = worker_glyph(worker, tick);
+                canvas.put(3, y, 1, &mark.to_string(), mark_style);
+                let mut room = width.saturating_sub(6);
+                if width >= LABEL_WIDTH
+                    && let Some(role) = worker_role(worker)
+                    // acpee has four short roles. Anything longer would
+                    // leave no name to read, so it is not drawn.
+                    && text_width(role) <= MAX_ROLE
+                {
+                    let label = text_width(role) as u16;
+                    canvas.put_right(width - 1, y, label, role, Style::DIM);
+                    room = room.saturating_sub(label + 1);
                 }
                 canvas.put(5, y, room, &worker.name, Style::PLAIN);
             }
-            Line::WorkerDoing(worker, last) => {
-                if !*last {
-                    canvas.put(3, y, 1, "│", Style::DIM);
-                }
-                let (text, style) = if worker.waiting {
-                    ("◆ waiting".to_owned(), Style::fg(Color::YELLOW))
+            Line::WorkerDoing(worker) => {
+                let style = if worker_asks(worker) {
+                    Style::fg(Color::YELLOW)
+                } else if worker.status == "failed" {
+                    Style::fg(Color::RED)
                 } else {
-                    (worker_doing(worker), Style::DIM)
+                    Style::DIM
                 };
-                canvas.put(5, y, width.saturating_sub(6), &text, style);
+                canvas.put(5, y, width.saturating_sub(6), &worker_doing(worker), style);
             }
-            Line::WorkerDetail(text, last) => {
-                if !*last {
-                    canvas.put(3, y, 1, "│", Style::DIM);
-                }
+            Line::WorkerDetail(text) => {
                 canvas.put(5, y, width.saturating_sub(6), text, Style::DIM);
             }
         }
@@ -444,7 +491,7 @@ fn title_line(
     canvas.put(1, y, 1, &mark.to_string(), mark_style);
     // Right side: agent, age, slot. The agent name is the first thing to go when narrow.
     let mut right = String::new();
-    if width >= 28 {
+    if width >= LABEL_WIDTH {
         right.push_str(coordinator.agent.name());
     }
     if let Some(since) = coordinator.since {

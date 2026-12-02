@@ -14,7 +14,7 @@ cargo test --locked
 node --test tests/bridges.mjs
 ```
 
-- 225 Rust tests and 2 Node tests pass on macOS. Three more run against the
+- 227 Rust tests and 2 Node tests pass on macOS. Three more run against the
   real acpee and are ignored by default; see "Run against acpee". They also pass when run from
   inside a Graveyard coordinator: every test clears the ambient `GRAVEYARD_*`
   variables and uses a temporary state directory.
@@ -82,9 +82,10 @@ application involved:
 - Watcher decision: a vanished host is never retired; an agent that exited
   under a live host is; a claim is given time, then marked for attention.
 - Subagents: the agent, model and effort of each are read from the status
-  record acpee 0.2.1 writes, where either of the last two can be null. The
-  agent ends each subagent row, the model and effort show for the selected
-  coordinator only, and a narrow pane drops the agent first.
+  record acpee 0.2.1 writes, where either of the last two can be null. Every
+  subagent row has its mark, its role at the right of its name, what it is
+  doing, and what it runs with. A frame is the same text wherever the
+  selection is. A narrow pane drops the role, and the agent before the model.
 - Sidebar state: every action names its session by key; closing needs `y`;
   pasted text is never run as keys; selection follows the session across
   refreshes; the demo never produces an effect.
@@ -183,6 +184,11 @@ Codex builders under acpee 0.2.2:
   tool in a nested object. Fixed, with a test that uses the record as it was
   printed.
 - Upgrading acpee from 0.2.1 to 0.2.2 while the coordinator ran broke nothing.
+- Later, under acpee 0.4.1, a builder and its reviewer on one task were named
+  alike but for the first letter, were both idle, and ran the same model. The
+  two rows read as one subagent listed twice. Rows now carry the role and a
+  status mark, and the 0.1.8 build drew that coordinator's five builders, and
+  real acpee builders and a reviewer in a scratch Ghostty window, with both.
 
 ## Found after an upgrade
 
