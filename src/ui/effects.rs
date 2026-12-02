@@ -12,8 +12,8 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use super::state::{Effect, GridLayout, LaunchRequest};
-use crate::runtime::{self, Launch, Resumed, Shell, ViewportBinding};
-use crate::sessions::Store;
+use crate::runtime::{self, Handed, Launch, Resumed, Shell, ViewportBinding};
+use crate::sessions::{Agent, Store};
 use crate::terminal::{Grid, GridCell, Surface, Terminals, match_surface};
 use crate::{Result, acpee, activity, enroll, invalid, native, watch};
 
@@ -500,7 +500,7 @@ fn launch(
     let started = launch
         .prepare(state_dir, acpee)
         .and_then(|()| enroll::enroll(state_dir, &key))
-        .and_then(|()| launch.command(state_dir, acpee, None, &ctx.shell))
+        .and_then(|()| launch.command(state_dir, acpee, None, None, &ctx.shell))
         .and_then(|command| {
             runtime::spawn_host(
                 &ctx.exe,
@@ -556,6 +556,53 @@ fn retry(ctx: &Context, key: &str) -> Result<Outcome> {
     )
 }
 
+/// Drops the records of this session's viewports. They are called for when
+/// their clients are gone: a record left behind would pass for a pane that
+/// still shows the session, and the session would not be shown again.
+fn forget_viewports(ctx: &Context, key: &str) {
+    for viewport in runtime::list_live_viewports(ctx.state_dir()) {
+        if viewport.pty_id.eq_ignore_ascii_case(key) {
+            runtime::pty::remove_viewport(ctx.state_dir(), &viewport.slot_id);
+        }
+    }
+}
+
+/// Hands a coordinator to another agent. The runtime does the hand-over; what
+/// is done here is to keep the session in its pane.
+fn hand_over(ctx: &Context, layout: GridLayout, key: &str, to: Agent) -> Result<Outcome> {
+    let acpee = (ctx.find_acpee)().ok_or_else(|| {
+        invalid(
+            "acpee 0.1.1 or newer is required to hand a session over. Press n once to install it.",
+        )
+    })?;
+    let label = ctx.label(key);
+    let pane = pane_for_key(ctx, key)?;
+    let handed = runtime::hand_over(&ctx.store, &ctx.exe, &acpee, &ctx.shell, key, to)?;
+    // A viewport of this build waits in its pane for the new host. One that an
+    // older build started left when the old host ended, and so did every
+    // viewport when no new host came. Its pane shows nothing any more.
+    let orphaned = pane.filter(|_| !runtime::is_shown(ctx.state_dir(), key));
+    if let Some(pane) = orphaned {
+        forget_viewports(ctx, key);
+        let _ = ctx.terminals.close(pane);
+    }
+    match handed {
+        Handed::Refused(reason) => Ok(Outcome::fail(format!("{label}: {reason}"))),
+        Handed::Started(_) => {
+            watch::request_scan(ctx.state_dir());
+            let unshown = orphaned
+                .and_then(|_| show(ctx, layout, key).err())
+                .map(|error| format!("{to} took over {label}, but it could not be shown: {error}"));
+            Ok(Outcome {
+                error: unshown.is_some(),
+                message: Some(unshown.unwrap_or_else(|| format!("handing {label} to {to}"))),
+                select: Some(key.to_owned()),
+                ..Outcome::default()
+            })
+        }
+    }
+}
+
 /// Carries out one effect and reports what happened.
 pub fn execute(ctx: &Context, layout: GridLayout, effect: &Effect) -> Outcome {
     let result = match effect {
@@ -582,6 +629,7 @@ pub fn execute(ctx: &Context, layout: GridLayout, effect: &Effect) -> Outcome {
             });
         }
         Effect::Retry(key) => retry(ctx, key),
+        Effect::HandOver { key, to } => hand_over(ctx, layout, key, *to),
     };
     result.unwrap_or_else(Outcome::fail)
 }

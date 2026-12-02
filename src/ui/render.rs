@@ -27,11 +27,12 @@ const IN_TURN: &str = "running_turn";
 const SPAWNING: &str = "spawning";
 const ASKING: &str = "awaiting_interrupt";
 
-const HELP: [(&str, &str); 11] = [
+const HELP: [(&str, &str); 12] = [
     ("j k", "move"),
     ("↵", "show: pick its pane"),
     ("1-9", "put in that slot"),
     ("h", "hide the pane"),
+    ("a", "hand to the other agent"),
     ("x", "close and stop"),
     ("n", "new coordinator"),
     ("m", "grid size"),
@@ -577,6 +578,40 @@ fn close_question(state: &AppState, key: &str) -> Vec<(String, Style)> {
     rows
 }
 
+/// The hand-over question: who gets the session, whether that agent picks up
+/// a conversation it already has, what is interrupted, and what carries over.
+fn hand_over_question(state: &AppState, key: &str, to: Agent) -> Vec<(String, Style)> {
+    let asked = state.snapshot.find(key);
+    let name = asked.map_or("this session", |coordinator| coordinator.project.as_str());
+    let to = to.name();
+    let mut rows = vec![(format!("hand {name} to {to}?"), Style::BOLD)];
+    let returning = asked
+        .is_some_and(|coordinator| coordinator.held_by.iter().any(|holder| holder.name() == to));
+    rows.push((
+        if returning {
+            format!("{to} resumes where it left")
+        } else {
+            format!("{to} gets a handoff note")
+        },
+        Style::DIM,
+    ));
+    if let Some(coordinator) = asked {
+        if coordinator.status == Status::Working {
+            rows.push((
+                format!("{} is mid-turn and stops", coordinator.agent.name()),
+                Style::fg(Color::YELLOW),
+            ));
+        }
+        match coordinator.workers.len() {
+            0 => {}
+            1 => rows.push(("its subagent keeps running".to_owned(), Style::DIM)),
+            count => rows.push((format!("its {count} subagents keep running"), Style::DIM)),
+        }
+    }
+    rows.push(("y hands over   any key cancels".to_owned(), Style::DIM));
+    rows
+}
+
 /// Draws the footer and returns how many rows it took.
 fn footer(state: &AppState, canvas: &mut Canvas) -> u16 {
     let (width, height) = (canvas.width, canvas.height);
@@ -605,6 +640,14 @@ fn footer(state: &AppState, canvas: &mut Canvas) -> u16 {
             );
             canvas.put(1, last, room, "y installs   any key cancels", Style::DIM);
             2
+        }
+        Mode::ConfirmHandOver { key, to } => {
+            let rows = hand_over_question(state, key, *to);
+            let top = height.saturating_sub(rows.len() as u16);
+            for (index, (text, style)) in rows.iter().enumerate() {
+                canvas.put(1, top + index as u16, room, text, *style);
+            }
+            rows.len() as u16
         }
         Mode::New(form) => new_form(form, canvas),
         Mode::Place { key, cursor } => place_map(state, key, *cursor, canvas),

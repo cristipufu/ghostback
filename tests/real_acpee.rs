@@ -10,9 +10,12 @@
 //!
 //! `tests/real/acpee/spawn.py` plays the coordinator: it starts subagents
 //! through `acpee stdio`, as an agent would. `tests/real/acpee/bin/grok` plays
-//! every subagent.
+//! every subagent. `tests/real/acpee/takeover.py` plays the acpee connection of
+//! an agent a coordinator was handed to.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
 
 use graveyard::acpee::{self, preview_with, retire_with};
 use std::path::{Path, PathBuf};
@@ -271,4 +274,167 @@ fn a_daemon_started_by_an_older_acpee_is_stopped_then_torn_down() {
     assert!(fixture.worktrees().is_empty());
     assert!(fixture.processes().is_empty(), "{:?}", fixture.processes());
     assert_eq!(fixture.branches().len(), 2);
+}
+
+/// The names of the subagents acpee reports for a coordinator directory.
+#[cfg(target_os = "macos")]
+fn team(acpee: &Path, dir: &Path) -> Vec<String> {
+    let status = Command::new(acpee)
+        .arg("--state-dir")
+        .arg(dir)
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    let mut names: Vec<String> = value["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|agent| agent["status"] != "terminated")
+        .map(|agent| agent["name"].as_str().unwrap().to_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A coordinator with real subagents is handed to another agent, under a real
+/// session host. The stand-in agents are told apart from real ones only by
+/// what they are: they report through the real hooks, and each keeps a real
+/// acpee connection beside itself, as an agent keeps its MCP servers.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "needs the real acpee and starts processes"]
+fn a_hand_over_leaves_acpees_daemon_and_subagents_to_the_incoming_agent() {
+    use common::{Sandbox, test_shell, wait_for};
+    use graveyard::lifecycle::Phase;
+    use graveyard::runtime::{self, Handed, Launch};
+    use graveyard::sessions::Agent;
+    use graveyard::{enroll, native};
+
+    let Some(acpee) = modern() else {
+        eprintln!("skipped: acpee 0.3.0 or newer is not installed");
+        return;
+    };
+    const KEY: &str = "0195f2b0-7c10-7000-8000-00000000c0f1";
+    let patience = Duration::from_secs(60);
+    let sandbox = Sandbox::new();
+    let state = sandbox.state();
+    let dir = runtime::coordinator_dir(state, KEY).unwrap();
+    let repo = &sandbox.workspace;
+    std::fs::write(repo.join("README.md"), "# fixture\n").unwrap();
+    for args in [
+        vec!["init", "-q", "-b", "main", "."],
+        vec!["add", "README.md"],
+        vec!["commit", "-q", "-m", "First"],
+    ] {
+        assert!(git(repo, &args).status.success());
+    }
+    // The subagents' harness, on the path of everything the agents start.
+    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/real/acpee");
+    let bin = sandbox.root.path().canonicalize().unwrap().join("harness");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::copy(here.join("bin/grok"), bin.join("grok")).unwrap();
+    let quote = |path: &Path| common::quote(path);
+    // Claude's acpee connection starts three builders and a reviewer.
+    std::fs::write(
+        state.join("fake-helper-claude"),
+        format!(
+            "PATH={}:\"$PATH\" exec python3 -I {} \"$ACPEE_STATE_DIR\" {} {}",
+            quote(&bin),
+            quote(&here.join("spawn.py")),
+            quote(repo),
+            quote(&acpee)
+        ),
+    )
+    .unwrap();
+    // Codex's connection only asks what is there, and writes it down.
+    let handed = state.join("handed.json");
+    std::fs::write(
+        state.join("fake-helper-codex"),
+        format!(
+            "exec python3 -I {} \"$ACPEE_STATE_DIR\" {} {}",
+            quote(&here.join("takeover.py")),
+            quote(&acpee),
+            quote(&handed)
+        ),
+    )
+    .unwrap();
+
+    let launch = Launch::new(KEY.to_owned(), Agent::Claude, repo.clone());
+    launch.prepare(state, &acpee).unwrap();
+    enroll::enroll(state, KEY).unwrap();
+    let command = launch
+        .command(state, &acpee, None, None, &test_shell())
+        .unwrap();
+    runtime::spawn_host(sandbox.exe(), state, KEY, repo, "fixture", Some(&command)).unwrap();
+    wait_for("the subagents to start", patience, || {
+        dir.join("fixture-ready").is_file()
+    });
+    let holds =
+        |agent: Agent| {
+            sandbox.store.binding(KEY).unwrap().is_some_and(|binding| {
+                binding.phase == Phase::Active && binding.session.agent == agent
+            })
+        };
+    wait_for("claude to be captured", patience, || holds(Agent::Claude));
+    let before = team(&acpee, &dir);
+    assert_eq!(before, ["b-clean", "b-committed", "b-dirty", "r-dirty"]);
+    let daemon = graveyard::acpee::daemon_pid(&dir)
+        .unwrap()
+        .expect("a daemon");
+    let daemon_key = native::brief(daemon).unwrap().key();
+
+    let outcome = runtime::hand_over(
+        &sandbox.store,
+        sandbox.exe(),
+        &acpee,
+        &test_shell(),
+        KEY,
+        Agent::Codex,
+    )
+    .unwrap();
+    assert!(matches!(outcome, Handed::Started(_)), "{outcome:?}");
+    wait_for("codex to take over", patience, || holds(Agent::Codex));
+    // The same daemon, by pid and birth time, with the same subagents.
+    assert!(native::alive(&daemon_key), "the daemon was stopped");
+    assert_eq!(graveyard::acpee::daemon_pid(&dir).unwrap(), Some(daemon));
+    assert_eq!(team(&acpee, &dir), before);
+    // The incoming agent's own connection is handed that team.
+    wait_for("codex's acpee connection to answer", patience, || {
+        handed.is_file()
+    });
+    let answer: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&handed).unwrap()).unwrap();
+    assert_eq!(answer["error"], false, "{answer}");
+    assert_eq!(
+        answer["agents"],
+        serde_json::json!(["b-clean", "b-committed", "b-dirty", "r-dirty"])
+    );
+    // And the note it was started on names them, as acpee reported them.
+    let note = std::fs::read_to_string(dir.join("handoff/001-to-codex.md")).unwrap();
+    for line in [
+        "- `b-clean` (builder, grok): idle",
+        "- `b-dirty` (builder, grok): idle",
+        "- `r-dirty` (reviewer, grok): idle",
+    ] {
+        assert!(note.contains(line), "{note}");
+    }
+    assert!(
+        note.contains("Not committed:") || note.contains("Nothing is uncommitted."),
+        "{note}"
+    );
+
+    // Closing it afterwards still ends everything: the agent with its host,
+    // then, through acpee, the daemon that no longer hangs under it.
+    runtime::kill_pty(state, KEY).unwrap();
+    let retired = retire_with(Some(&acpee), &dir);
+    assert!(retired.problem.is_none(), "{:?}", retired.problem);
+    wait_for("the daemon to stop", patience, || {
+        !native::alive(&daemon_key)
+    });
 }

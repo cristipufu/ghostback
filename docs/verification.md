@@ -14,7 +14,7 @@ cargo test --locked
 node --test tests/bridges.mjs
 ```
 
-- 227 Rust tests and 2 Node tests pass on macOS. Three more run against the
+- 253 Rust tests and 2 Node tests pass on macOS. Four more run against the
   real acpee and are ignored by default; see "Run against acpee". They also pass when run from
   inside a Graveyard coordinator: every test clears the ambient `GRAVEYARD_*`
   variables and uses a temporary state directory.
@@ -162,6 +162,65 @@ work`; `y` closed the session, removed the worktrees and the directory, and
 said `1 branch kept`. With a worktree acpee keeps, the session closed, the
 message gave acpee's reason, and the directory stayed with that worktree in it.
 
+## Handing a coordinator over
+
+What the tests run, with real session hosts and a stand-in agent that reports
+through the real hook command under the name `claude` or `codex`:
+
+- A session goes to Codex and back. Each time the outgoing agent and its host
+  are gone, the incoming agent runs under a new host with the same key, and a
+  stand-in daemon started in its own process group by the first agent, as
+  acpee starts its own, is still the same process.
+- The incoming agent starts on the note as its last argument, through two
+  layers of shell quoting and a path with a space and an apostrophe in it. An
+  agent new to the session starts a new conversation; one that held it reopens
+  its own by exact ID. Neither the prompt nor the conversation is kept as a
+  launch option.
+- The note for a returning agent holds only what happened after it left, and
+  leaves out Graveyard's own first prompt and the reply to it.
+- Only the session's own agent writes to the record of prompts and answers.
+  An agent started inside the coordinator does not.
+- An incoming agent that reports another conversation than the one it holds
+  is refused. The row keeps the outgoing agent and conversation, and a retry
+  resumes those.
+- A hand-over that cannot happen stops nothing: to the same agent, to one that
+  cannot take a session, from a session that is not running, and when the
+  recorded daemon is some other process, which is not signalled.
+- A viewport client stays attached through the hand-over and shows the
+  incoming agent. One that was promised a new host that never comes leaves.
+
+Each of four guards was removed in turn to see its test fail: sparing the
+daemon, checking the successor's identity, checking who reports a turn, and
+the viewport waiting for the new host.
+
+Against the real acpee 0.4.1 (`tests/real_acpee.rs`, the fourth ignored test):
+a coordinator whose stand-in agent keeps a real `acpee stdio` connection, with
+three real builders and a reviewer, is handed over under a real session host.
+The daemon is the same process afterwards, by pid and birth time. acpee
+reports the same four subagents. The incoming agent's own connection is
+handed all four by `await_events`, and the note names them with their roles.
+Closing the session afterwards stops the daemon through acpee.
+
+Through the real sidebar in a scratch Ghostty window, with the same stand-ins
+and the real acpee: `a` then `y` handed a Claude session to Codex and back.
+The row changed agent, the same daemon ran throughout, the subagents were not
+restarted, and the window had the same panes before and after each hand-over.
+`x` then `y` stopped the daemon and every subagent and deleted the directory.
+
+The first of those runs started the real Codex by mistake, because the scratch
+shell put Homebrew's directory ahead of the stand-ins. Codex was not signed in
+under the throwaway home and never reported. The session stayed on Claude's
+saved conversation, which is what a hand-over to an agent that does not come
+up is meant to do. The script now refuses to run unless both agents resolve to
+the stand-ins.
+
+Checked against the real agents, outside Graveyard, with one-word prompts:
+
+- Claude Code 2.1.334 and Codex 0.172.0 each resume a conversation by ID with
+  a first prompt, in the same conversation.
+- Claude Code's hooks carry the prompt and the final answer under the names
+  Graveyard reads. Codex's are read from its own hook schema at that version.
+
 ## Checked by hand
 
 - The sidebar was also driven in a private pty at 33 columns. With two spinners
@@ -217,10 +276,17 @@ The checks in "Run against acpee" were repeated with acpee 0.4.0.
 
 None of these was run:
 
+- A hand-over between the real Claude Code and the real Codex, through
+  Graveyard, from the first prompt to the incoming agent acting on its note.
+  Each piece was checked against the real agents by itself; the whole was run
+  with stand-in agents.
+- That Codex runs the `Stop` hook once it is approved, and sends the final
+  answer in it. Loading an unapproved hook for a test needs Codex's own flag
+  for bypassing that approval, which was not used.
+- How a real agent reads a long note, and whether a returning agent re-reads
+  the files the note tells it changed.
 - Resume after a crash or a reboot with a real agent, and coordinators other
   than Claude Code.
-- That the hooks of the owner's coordinator are recorded again once this
-  version is installed. The same situation is covered by the tests above.
 - Closing a coordinator whose subagents run real agents and hold worktrees of
   many gigabytes: how long acpee takes to remove them, and how the sidebar
   reads meanwhile.

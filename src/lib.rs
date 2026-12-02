@@ -1,9 +1,10 @@
 //! Graveyard: coding-agent coordinators hosted in detachable ptys, shown in a
 //! Ghostty sidebar, and resumed by exact conversation ID.
 //!
-//! Portable policy (`sessions`, `lifecycle`, `agents`, `capture`, `activity`)
-//! knows nothing about a terminal application. Terminal automation lives behind
-//! [`terminal::Terminals`]; the only implementation is `terminal::ghostty`.
+//! Portable policy (`sessions`, `lifecycle`, `agents`, `capture`, `activity`,
+//! `handoff`) knows nothing about a terminal application. Terminal automation
+//! lives behind [`terminal::Terminals`]; the only implementation is
+//! `terminal::ghostty`.
 
 pub mod acpee;
 pub mod activity;
@@ -13,6 +14,7 @@ pub mod capture;
 pub mod distribution;
 pub mod enroll;
 pub mod files;
+pub mod handoff;
 pub mod hook;
 pub mod install;
 pub mod lifecycle;

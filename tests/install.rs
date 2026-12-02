@@ -115,7 +115,7 @@ fn json_hooks_merge_without_losing_user_hooks() {
 }
 
 #[test]
-fn claude_reports_turn_ends_and_codex_does_not() {
+fn each_agent_gets_the_hooks_it_can_report_with() {
     let claude = parsed(&merge_hook("{}", "claude", "managed", false).unwrap());
     for event in [
         "SessionStart",
@@ -129,9 +129,24 @@ fn claude_reports_turn_ends_and_codex_does_not() {
             "{event}"
         );
     }
+    // Codex reports the start of a session, each prompt, and the end of a turn.
     let codex = parsed(&merge_hook("{}", "codex", "managed", false).unwrap());
-    assert_eq!(codex["hooks"].as_object().unwrap().len(), 2);
-    assert!(codex["hooks"].get("Stop").is_none());
+    assert_eq!(codex["hooks"].as_object().unwrap().len(), 3);
+    for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
+        assert_eq!(
+            codex["hooks"][event][0]["hooks"][0]["command"], "managed",
+            "{event}"
+        );
+    }
+    // An installation from before Codex reported turn ends gains that hook,
+    // and what was already there is not touched.
+    let before = "{\n  \"hooks\": {\n    \"SessionStart\": [{\"hooks\": [{\"type\": \"command\",   \"command\": \"managed\"}]}],\n    \"UserPromptSubmit\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"managed\"}]}]\n  }\n}\n";
+    let upgraded = merge_hook(before, "codex", "managed", false).unwrap();
+    for line in before.lines().filter(|line| line.contains("managed")) {
+        assert!(upgraded.contains(line.trim_end_matches(',')), "{upgraded}");
+    }
+    assert_eq!(parsed(&upgraded)["hooks"]["Stop"], codex["hooks"]["Stop"]);
+    assert_eq!(parsed(&upgraded)["hooks"].as_object().unwrap().len(), 3);
     // Removal takes the command out of every event, whichever version added it.
     let everywhere = merge_hook("{}", "claude", "managed", false).unwrap();
     assert_eq!(

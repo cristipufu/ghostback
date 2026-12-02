@@ -2,6 +2,20 @@
 
 Each section becomes the notes of that release.
 
+## 0.2.0
+
+**New**
+
+- <kbd>a</kbd> hands a coordinator from Claude Code to Codex, or back. It asks first. The subagents keep running through it, and the incoming agent takes them over.
+- The incoming agent starts on a note: what you asked and what was answered while it was away, what git says changed, and what the subagents are doing. An agent that held the session before reopens its own conversation.
+- The session stays in its pane while it changes hands.
+- A hand-over that fails loses nothing. The row says why, and <kbd>r</kbd> resumes the agent and conversation it had.
+- Codex coordinators show `◆` when they are waiting for you. Codex will ask you once to approve Graveyard's new hook; until it has run, Codex is shown as before.
+
+**Changed**
+
+- Graveyard now keeps each prompt you give a Claude Code or Codex coordinator, and each final answer, in that coordinator's private directory. They are what the note is written from. They stay on this machine, are readable by your account only, and are deleted when you close the coordinator.
+
 ## 0.1.8
 
 **New**

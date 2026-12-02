@@ -5,11 +5,13 @@
 //! launched carries its key in the environment its session host set. Without
 //! that key the hook returns before it opens the database or inspects a process.
 
+use crate::handoff::thread::{self, Kind, Said};
 use crate::lifecycle::{Capture, CaptureOutcome};
 use crate::runtime::Launch;
 use crate::sessions::{Agent, Store, hook_session, unselected};
 use crate::{
-    FaultKind, Result, activity, capture, enroll, invalid, is_fault, lifecycle, native, runtime_env,
+    FaultKind, Result, activity, capture, enroll, handoff, invalid, is_fault, lifecycle, native,
+    runtime_env,
 };
 use serde_json::Value;
 use std::io::Read;
@@ -93,16 +95,18 @@ fn apply(store: &Store, agent: Agent, payload: &Value, identity: &Identity) -> R
         .get("hook_event_name")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let turn = activity::turn_for_event(agent, payload);
+    // An agent's word about its turns counts once it has reported the end of
+    // one. Until then a start with no end would read as working for ever.
+    let turn = activity::turn_for_event(agent, payload)
+        .filter(|_| event == "Stop" || activity::trusted(&store.directory, agent));
     if matches!(
         event,
         "Stop" | "Notification" | "SessionEnd" | "PostToolUse"
     ) {
         // These say how the turn is going. They do not name a conversation to save.
-        return match turn {
-            Some(turn) => report_turn(store, agent, payload, identity, turn),
-            None => Ok(()),
-        };
+        let answer = Some(text(payload, "last_assistant_message"))
+            .filter(|answer| event == "Stop" && !answer.trim().is_empty());
+        return report_turn(store, agent, payload, identity, turn, answer);
     }
     let cleared = unselected(agent, payload)?;
     let tick = if agent == Agent::Opencode {
@@ -162,39 +166,94 @@ fn apply(store: &Store, agent: Agent, payload: &Value, identity: &Identity) -> R
     {
         activity::record(&store.directory, &identity.key, turn, note(payload))?;
     }
+    if outcome.captured() && event == "UserPromptSubmit" {
+        remember(
+            store,
+            identity,
+            Said {
+                agent,
+                conversation: text(payload, "session_id"),
+                kind: Kind::Prompt,
+                text: text(payload, "prompt"),
+            },
+        );
+    }
     store.health(&format!("hook.{}", agent.name()), "captured")?;
     crate::watch::request_scan(&store.directory);
     Ok(())
 }
 
-fn note(payload: &Value) -> &str {
-    payload.get("message").and_then(Value::as_str).unwrap_or("")
+fn text<'a>(payload: &'a Value, name: &str) -> &'a str {
+    payload.get(name).and_then(Value::as_str).unwrap_or("")
 }
 
-/// Records a turn state, but only for the process that owns the saved
-/// conversation. A one-shot run or a subagent inside the session fires the same
-/// hooks, and must not make its coordinator look like it is waiting.
+fn note(payload: &Value) -> &str {
+    text(payload, "message")
+}
+
+/// Adds a prompt or an answer to the coordinator's thread, for an agent a
+/// coordinator can be handed to or from. A turn that cannot be recorded does
+/// not disturb the agent; the reason is kept for `status`.
+fn remember(store: &Store, identity: &Identity, said: Said<'_>) {
+    if !handoff::supports(said.agent) {
+        return;
+    }
+    let recorded = crate::runtime::coordinator_dir(&store.directory, &identity.key)
+        .and_then(|dir| thread::record(&dir, said));
+    if let Err(error) = recorded {
+        let _ = store.health(
+            &format!("thread.{}", said.agent.name()),
+            &format!("Turn not recorded: {error}"),
+        );
+    }
+}
+
+/// Records a turn state and, at the end of a turn, the agent's final answer,
+/// but only for the process that owns the saved conversation. A one-shot run
+/// or a subagent inside the session fires the same hooks, and must not make its
+/// coordinator look like it is waiting or speak in its thread.
 fn report_turn(
     store: &Store,
     agent: Agent,
     payload: &Value,
     identity: &Identity,
-    turn: activity::Turn,
+    turn: Option<activity::Turn>,
+    answer: Option<&str>,
 ) -> Result<()> {
+    let turn = turn.filter(|turn| {
+        *turn == activity::Turn::Blocked
+            || activity::load(&store.directory, &identity.key).is_none_or(|now| now.turn != *turn)
+    });
     // Nothing would change, so no process is inspected and the database stays closed.
-    if turn != activity::Turn::Blocked
-        && activity::load(&store.directory, &identity.key).is_some_and(|now| now.turn == turn)
-    {
+    if turn.is_none() && answer.is_none() {
         return Ok(());
     }
     let Ok(owner) = owning_agent(agent, &identity.host) else {
         return Ok(());
     };
-    let owns = store
+    let Some(binding) = store
         .binding(&identity.key)?
-        .is_some_and(|binding| binding.owner_key == owner.key());
-    if owns {
+        .filter(|binding| binding.owner_key == owner.key())
+    else {
+        return Ok(());
+    };
+    if text(payload, "hook_event_name") == "Stop" {
+        activity::trust(&store.directory, agent);
+    }
+    if let Some(turn) = turn {
         activity::record(&store.directory, &identity.key, turn, note(payload))?;
+    }
+    if let Some(answer) = answer {
+        remember(
+            store,
+            identity,
+            Said {
+                agent,
+                conversation: binding.session.session_id.as_str(),
+                kind: Kind::Answer,
+                text: answer,
+            },
+        );
     }
     Ok(())
 }

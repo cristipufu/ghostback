@@ -6,6 +6,7 @@
 
 use crate::acpee::Subagent;
 use crate::activity::{self, Activity, Turn};
+use crate::handoff::seats;
 use crate::lifecycle::{Binding, Phase};
 use crate::runtime::{self, Launch, PtyMeta, ViewportBinding};
 use crate::sessions::{Agent, Store};
@@ -70,6 +71,9 @@ pub struct Coordinator {
     pub running: bool,
     pub created_at: i64,
     pub workers: Vec<Subagent>,
+    /// The agents that hold a conversation in this session's thread, from
+    /// earlier hand-overs.
+    pub held_by: Vec<Agent>,
 }
 
 /// The notice for a watcher that has not reported. The sidebar restarts the
@@ -125,6 +129,8 @@ pub struct Facts<'a> {
     pub activity: Option<&'a Activity>,
     /// A command the agent is running right now.
     pub tool: Option<&'a str>,
+    /// The agent the session is being handed to, while that is under way.
+    pub handing_to: Option<Agent>,
 }
 
 /// Status, the one-line detail under the name, and when the status began.
@@ -132,15 +138,19 @@ pub fn classify(facts: &Facts<'_>) -> (Status, String, Option<i64>) {
     if facts.phase == Some(Phase::Attention) {
         return (Status::Failed, facts.reason.to_owned(), None);
     }
+    let claimed = || match facts.handing_to {
+        Some(agent) => format!("handing to {}", agent.name()),
+        None => "resuming".to_owned(),
+    };
     if !facts.host_alive {
         return match facts.phase {
-            Some(Phase::Claim) => (Status::Starting, "resuming".into(), None),
+            Some(Phase::Claim) => (Status::Starting, claimed(), None),
             Some(Phase::Active | Phase::Retry) => (Status::Saved, "saved".into(), None),
             _ => (Status::Exited, String::new(), None),
         };
     }
     if facts.phase == Some(Phase::Claim) {
-        return (Status::Starting, "resuming".into(), None);
+        return (Status::Starting, claimed(), None);
     }
     if !facts.agent_running {
         return if facts.phase.is_none() && facts.host_age_secs < STARTING_SECS {
@@ -343,6 +353,12 @@ pub fn collect_with(
             agent: Some(agent),
             activity: reported.as_ref(),
             tool: tool.as_deref(),
+            // A claim that starts another agent than the saved one is a hand-over.
+            handing_to: binding
+                .filter(|binding| binding.phase == Phase::Claim)
+                .zip(launch.as_ref())
+                .filter(|(binding, launch)| launch.agent != binding.session.agent)
+                .map(|(_, launch)| launch.agent),
         });
         snapshot.coordinators.push(Coordinator {
             key: key.clone(),
@@ -363,6 +379,9 @@ pub fn collect_with(
                 .or_else(|| binding.map(|binding| binding.changed_at))
                 .unwrap_or(0),
             workers: Vec::new(),
+            held_by: runtime::coordinator_dir(state_dir, key)
+                .map(|dir| seats::holders(&dir))
+                .unwrap_or_default(),
         });
     }
     // Launch order. It does not change when a status does, so rows never jump.
@@ -529,9 +548,17 @@ mod tests {
         let reported = activity(Turn::Waiting, "");
         let quiet = Facts {
             activity: Some(&reported),
-            ..live(Agent::Codex)
+            ..live(Agent::Grok)
         };
         assert_eq!(classify(&quiet).0, Status::Idle);
+        // Codex reports the end of a turn. Nothing is recorded for it until
+        // it has done so once, and without a record it is only idle.
+        assert_eq!(classify(&live(Agent::Codex)).0, Status::Idle);
+        let finished = Facts {
+            activity: Some(&reported),
+            ..live(Agent::Codex)
+        };
+        assert_eq!(classify(&finished).0, Status::Waiting);
         let busy = Facts {
             tool: Some("rg"),
             ..live(Agent::Grok)

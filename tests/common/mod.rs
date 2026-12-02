@@ -70,127 +70,34 @@ pub fn wait_for(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
 /// Source of the stand-in agent. It reports through the real hook command,
 /// exactly as an agent's lifecycle hooks would, and then idles.
 ///
-/// The conversation is the argument after `--resume`, or the contents of
-/// `<state>/fake-report` when that file exists, or a fixed ID. After the session
-/// start it sends each event listed in `<state>/fake-script`, one per line as
-/// `Event` or `Event:message`. It writes its arguments to
-/// `<state>/fake-argv-<key>` and exits by itself after two minutes so a failed
-/// test cannot leave it behind.
+/// It is the agent its file is named after: `claude` or `codex`. The
+/// conversation is the argument after `--resume` (or `resume` for Codex), or
+/// the contents of `<state>/fake-report` when that file exists, or a fixed ID
+/// per agent. After the session start it sends each event listed in
+/// `<state>/fake-script`, one per line as `Event` or `Event:message`; the
+/// message is also the prompt of a `UserPromptSubmit` and the final answer of a
+/// `Stop`. It writes its arguments to `<state>/fake-argv-<key>` and exits by
+/// itself after two minutes so a failed test cannot leave it behind.
+///
+/// Started with a first prompt from Graveyard as its last argument, it takes
+/// that prompt and answers it, as an agent would.
 ///
 /// Further files change what it does:
 /// - `fake-cwd`: the directory it reports instead of its own.
 /// - `fake-nested`: one line per agent to start inside itself, as an ID
 ///   followed by that agent's arguments. Each reports a start and a stop.
 /// - `fake-late`: events to send once `fake-go` appears.
-const AGENT_SOURCE: &str = r#"
-use std::io::Write;
-use std::process::{Command, Stdio};
+/// - `fake-daemon`: it starts a stand-in acpee daemon the way acpee's own
+///   connection does, in a process group of its own, and records it in
+///   `daemon.json`. A daemon already recorded and running is left alone.
+/// - `fake-helper-<agent>`: a shell command it keeps running beside itself,
+///   as a real agent keeps its MCP servers.
+///
+/// Named `acpee`, the same program is that daemon: it only waits.
+const AGENT_SOURCE: &str = include_str!("agent.rs");
 
-fn hook(state: &str, payload: &str) -> String {
-    let mut hook = Command::new(GRAVEYARD_PATH)
-        .args(["--state-dir", state, "hook", "claude", "--strict"])
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    hook.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
-    let output = hook.wait_with_output().unwrap();
-    format!(
-        "hook={} {}",
-        output.status.success(),
-        String::from_utf8_lossy(&output.stderr).trim()
-    )
-}
-
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let state = std::env::var("GRAVEYARD_STATE_DIR").unwrap_or_default();
-    let key = std::env::var("GRAVEYARD_TERMINAL_KEY").unwrap_or_default();
-    let resumed = args
-        .iter()
-        .position(|arg| arg == "--resume")
-        .and_then(|index| args.get(index + 1))
-        .cloned();
-    let forced = std::fs::read_to_string(format!("{state}/fake-report"))
-        .ok()
-        .map(|text| text.trim().to_owned());
-    let id = forced
-        .or(resumed)
-        .unwrap_or_else(|| "0195f2b0-7c10-7000-8000-00000000a001".to_owned());
-    let cwd = std::fs::read_to_string(format!("{state}/fake-cwd"))
-        .map(|text| text.trim().to_owned())
-        .unwrap_or_else(|_| std::env::current_dir().unwrap().display().to_string());
-    let event = |name: &str, message: &str| {
-        format!(
-            "{{\"hook_event_name\":{name:?},\"session_id\":\"{id}\",\"cwd\":{cwd:?},\"message\":{message:?}}}"
-        )
-    };
-    if let Ok(nested) = std::env::var("FAKE_NESTED_ID") {
-        // An agent started inside another one: it reports under its own ID and ends.
-        let event = |name: &str| {
-            format!("{{\"hook_event_name\":{name:?},\"session_id\":\"{nested}\",\"cwd\":{cwd:?}}}")
-        };
-        let said = format!(
-            "{}\n{}\n",
-            hook(&state, &event("SessionStart")),
-            hook(&state, &event("Stop"))
-        );
-        let mut log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(format!("{state}/fake-nested-out-{key}"))
-            .unwrap();
-        log.write_all(said.as_bytes()).unwrap();
-        return;
-    }
-    let _ = std::fs::write(format!("{state}/fake-argv-{key}"), args.join("\n"));
-    println!("fake agent {id} {}", hook(&state, &event("SessionStart", "")));
-    for line in std::fs::read_to_string(format!("{state}/fake-script"))
-        .unwrap_or_default()
-        .lines()
-    {
-        let (name, message) = line.split_once(':').unwrap_or((line, ""));
-        println!("{name} {}", hook(&state, &event(name, message)));
-    }
-    for line in std::fs::read_to_string(format!("{state}/fake-nested"))
-        .unwrap_or_default()
-        .lines()
-    {
-        let mut parts = line.split_whitespace();
-        let Some(nested) = parts.next() else { continue };
-        let _ = Command::new(std::env::current_exe().unwrap())
-            .args(parts)
-            .env("FAKE_NESTED_ID", nested)
-            .status();
-    }
-    let _ = std::fs::write(format!("{state}/fake-done-{key}"), "");
-    if let Ok(late) = std::fs::read_to_string(format!("{state}/fake-late")) {
-        let waiting = std::time::Instant::now();
-        while !std::path::Path::new(&format!("{state}/fake-go")).exists()
-            && waiting.elapsed() < std::time::Duration::from_secs(30)
-        {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        for line in late.lines() {
-            let (name, message) = line.split_once(':').unwrap_or((line, ""));
-            println!("{name} {}", hook(&state, &event(name, message)));
-        }
-        let _ = std::fs::write(format!("{state}/fake-late-done-{key}"), "");
-    }
-    let mut line = String::new();
-    let started = std::time::Instant::now();
-    while started.elapsed() < std::time::Duration::from_secs(120) {
-        line.clear();
-        match std::io::stdin().read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) if line.trim() == "exit" => return,
-            Ok(_) => println!("echo {}", line.trim()),
-        }
-    }
-}
-"#;
-
-/// A directory holding the stand-in agent as `claude`, built once per test binary.
+/// A directory holding the stand-in agent as `claude` and `codex`, and the
+/// stand-in daemon as `acpee`, built once per test binary.
 pub fn agent_bin() -> &'static Path {
     static BIN: OnceLock<TempDir> = OnceLock::new();
     BIN.get_or_init(|| {
@@ -212,6 +119,10 @@ pub fn agent_bin() -> &'static Path {
             "{}",
             String::from_utf8_lossy(&built.stderr)
         );
+        // The same program under the other names it answers to.
+        for name in ["codex", "acpee"] {
+            std::fs::copy(dir.path().join("claude"), dir.path().join(name)).unwrap();
+        }
         dir
     })
     .path()

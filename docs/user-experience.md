@@ -101,10 +101,49 @@ The title line shows how many coordinators are waiting, and `u` jumps to the
 next one. When a coordinator starts waiting, Graveyard asks Ghostty to post a
 notification.
 
-Waiting is reported by the agent itself. Claude Code reports the start and the
-end of each turn, so it shows `◆` and an age. The other agents do not report
-the end of a turn. For them the sidebar shows a running tool or `·`. It does
-not guess.
+Waiting is reported by the agent itself. Claude Code and Codex report the start
+and the end of each turn, so they show `◆` and an age. Codex asks you to
+approve each hook, so it is believed only once it has reported the end of a
+turn; until then it shows a running tool or `·`, like the agents that do not
+report the end of a turn at all. The sidebar does not guess.
+
+## Hand a coordinator to the other agent
+
+`a` hands the selected coordinator from Claude Code to Codex, or from Codex to
+Claude Code. It asks first, and only `y` confirms. The question says whether
+the other agent picks up a conversation it already has in this session or
+starts from a note, whether the current agent is in the middle of a turn, and
+how many subagents keep running.
+
+On `y`:
+
+- The current agent is stopped. Its conversation stays saved for this session.
+- Its subagents are not touched. They belong to acpee, which keeps running,
+  and the incoming agent connects to the same acpee.
+- The other agent starts in the same pane, in the same directory. If it held
+  this session before, it reopens that conversation. Otherwise it starts a new
+  one.
+- Its first prompt points it at a note Graveyard wrote for it. The note holds
+  what you asked and what was answered while it was away, what git says
+  changed, and what the subagents are doing.
+
+The row shows `handing to codex` until the incoming agent reports its
+conversation. If it never does, for example because that agent is not
+installed or not signed in, the row fails with the reason after a short wait,
+and `r` resumes the agent and conversation the session had before. If the
+incoming agent is still running in the pane, `r` asks you to exit it first.
+Nothing is lost by a hand-over that fails.
+
+To write that note, Graveyard records each prompt you give a Claude Code or
+Codex coordinator and each final answer, in the coordinator's private
+directory: `coordinators/<session>/thread.jsonl` in Graveyard's state
+directory. Tool calls and intermediate output are not recorded. The file is
+readable by your account only, never leaves the machine, and is deleted with
+the directory when you close the coordinator. The notes are kept beside it in
+`handoff/`.
+
+Handing over works between Claude Code and Codex. The other agents do not
+report what a hand-over needs.
 
 ## Close a coordinator
 

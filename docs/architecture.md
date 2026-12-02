@@ -42,10 +42,11 @@ AppleScript terminal `id`, which Ghostty exposes for its `SurfaceView` UUID.
 | Module | Responsibility |
 | --- | --- |
 | `sessions` | Agent names, conversation ID validation, the SQLite store |
-| `lifecycle` | Phases, guarded transitions, the exclusive resume claim |
+| `lifecycle` | Phases, guarded transitions, the exclusive resume claim and the successor it can name |
 | `agents` | Which launch options are replayed on resume, and which runs are interactive |
 | `capture` | Reading a conversation from an agent's own registry, log, or rollout |
 | `activity` | The turn state an agent's hooks report: working, waiting, blocked |
+| `handoff` | What ties one session's agents together: the record of prompts and answers, the conversation each agent holds, and the note an incoming agent reads |
 | `hook` | Applying one lifecycle hook payload |
 | `watch` | The capture watcher and its decision rule for sessions that ended |
 | `enroll` | The set of session keys Graveyard launched |
@@ -53,6 +54,7 @@ AppleScript terminal `id`, which Ghostty exposes for its `SurfaceView` UUID.
 | `runtime::pty` | Session hosts, viewport clients, and their registry |
 | `runtime::launch` | A coordinator's private directory and its launch command |
 | `runtime::resume` | Starting a new host for a saved coordinator |
+| `runtime::handover` | Handing a running coordinator to another agent, with its subagents |
 | `acpee` | Finding the external `acpee` binary, reading its status, asking it to tear down what it made |
 | `terminal` | The `Terminals` trait and its Ghostty implementation |
 | `ui` | The sidebar: state machine, renderer, input parser, effects |
@@ -61,7 +63,7 @@ AppleScript terminal `id`, which Ghostty exposes for its `SurfaceView` UUID.
 | `main` | Argument parsing and printing |
 
 Policy modules (`sessions`, `lifecycle`, `agents`, `activity`, `watch::judge`,
-`ui::state`, `ui::model::classify`) are pure. They take facts and return
+`handoff::note`, `ui::state`, `ui::model::classify`) are pure. They take facts and return
 decisions, and they are tested without a process or a terminal.
 
 Nothing outside `terminal` names a terminal application. The sidebar reaches
@@ -107,6 +109,12 @@ that.
 - A host that sees its session end by itself records that. A host that is
   killed, or lost in a reboot, leaves no such record. This is how an exit is
   told apart from a crash.
+- A session is stopped in one of two ways, and the caller says which. Stopped
+  for good, its viewports are told to leave their panes and everything it
+  started ends. Stopped for replacement, to make room for a new host under the
+  same key, its viewports wait in their panes for that host, and one process is
+  spared with everything under it. A viewport waits only while a replacement
+  is announced, and the announcement lapses by itself.
 
 ## Capture
 
@@ -143,6 +151,8 @@ stateDiagram-v2
     active --> claim: host gone and no exit recorded
     retry --> claim: resume started
     claim --> active: agent confirms the same conversation
+    active --> claim: a person hands it to another agent
+    claim --> active: that agent reports its conversation
     claim --> attention: mismatch, early exit, or timeout
     active --> attention: agent dropped its conversation
     attention --> retry: a person asks
@@ -160,6 +170,13 @@ only while the row still matches. A slow observer cannot undo a newer fact.
   reports the same conversation ID. Starting the command is not acknowledgement.
 - **Mismatch.** A different ID moves the row to `attention` and keeps the saved
   one.
+- **Hand-over.** A claim can name a successor: another agent, and the
+  conversation that agent holds in this session if it holds one. The claim and
+  the successor are written in one transaction. The row keeps the outgoing
+  conversation until the successor reports, and takes the successor's then, in
+  the transaction that reads the claim. Any other report is a mismatch. The
+  next claim on the row, of either kind, forgets the successor, so a hand-over
+  that failed cannot be completed later by accident.
 - **A vanished host is never retired.** That is what a crash and a reboot look
   like, and those are the sessions to resume. A row is retired when the agent
   exited under a live host, when the host recorded the session's own end, or
@@ -177,11 +194,50 @@ only while the row still matches. A slow observer cannot undo a newer fact.
 - **The launch directory is the saved directory.** An agent reports wherever
   its tools moved to; the conversation is filed under where it was started.
 
+## Hand-over
+
+A coordinator is one thread of work that Claude Code and Codex can hold in
+turn. Each keeps its own conversation. What ties them together is kept as
+files in the coordinator's private directory, by the `handoff` module, which
+knows nothing about processes or panes:
+
+| File | Holds |
+| --- | --- |
+| `thread.jsonl` | Each prompt and each final answer, as the agent's hooks reported them |
+| `seats.json` | The conversation each agent holds, its launch options, and how far through the thread and the repository it had seen when it left |
+| `handoff/NNN-to-<agent>.md` | The note written for each incoming agent |
+
+`runtime::handover` puts a hand-over together, in an order that loses nothing
+if any step fails:
+
+1. Find acpee's daemon for this coordinator. If the recorded process cannot be
+   told to be that daemon, stop here.
+2. Write the note and save the outgoing agent's seat, while that agent still
+   runs.
+3. Stop the session for replacement, sparing the daemon. The subagents are
+   children of the daemon, and the daemon is a child of the agent's own acpee
+   connection, so an ordinary stop would end the whole team.
+4. Claim the row with the successor, and start the incoming agent under a new
+   host with the same key and the same acpee wiring.
+
+Only the session's own agent writes to the thread. A hook from a one-shot run
+or from an agent started inside the coordinator is refused before anything is
+recorded, by the same check that keeps it from changing the turn state.
+
+The note is the only place the session's words go. The incoming agent's first
+prompt is one fixed sentence and the note's path, so no conversation text is on
+a command line. In the note, everything quoted from the person, the other
+agent, git and acpee sits below a line that says it is a record, and each
+quoted line is marked as a quotation. A commit ID is the only saved value that
+reaches git as an argument, and only when it is one.
+
 ## Storage and installation
 
 SQLite in WAL mode with full synchronisation. The schema is created once; later
 connections only read its version. An unknown newer schema is refused before
-anything is written. A saved row that no longer validates is reported as
+anything is written. One table, `successors`, was added after the first
+release. It changes nothing an earlier build reads, so the version is the
+same, and it is created by the first write that needs it. A saved row that no longer validates is reported as
 unreadable and does not hide the others. Retired rows are purged after 30 days.
 
 Setup plans every edit, validates the whole plan, then applies it as one

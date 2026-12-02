@@ -86,12 +86,15 @@ impl Launch {
     ///
     /// It runs the agent with this coordinator's wiring under `shell`, and leaves
     /// a shell behind when the agent exits. With `resume` it reopens that exact
-    /// conversation.
+    /// conversation. With `prompt` the agent starts on that prompt; it is the
+    /// last argument, where each agent takes a first prompt, and is never
+    /// saved as a launch option.
     pub fn command(
         &self,
         state_dir: &Path,
         acpee: &Path,
         resume: Option<ResumeTarget<'_>>,
+        prompt: Option<&str>,
         shell: &Shell,
     ) -> Result<String> {
         let dir = coordinator_dir(state_dir, &self.key)?;
@@ -125,6 +128,13 @@ impl Launch {
         if let Some(target) = resume {
             argv.push(self.agent.resume_flag().to_owned());
             argv.push(target.session_id.to_string());
+        }
+        if let Some(prompt) = prompt {
+            if prompt.is_empty() || prompt.starts_with('-') || prompt.chars().any(char::is_control)
+            {
+                return Err(invalid("a first prompt must be one line of plain text"));
+            }
+            argv.push(prompt.to_owned());
         }
 
         let cwd = self

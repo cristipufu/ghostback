@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use graveyard::lifecycle::{Capture, CaptureOutcome, Decision, Phase, Seen};
-use graveyard::sessions::{Agent, Session, Store};
+use graveyard::lifecycle::{Capture, CaptureOutcome, Decision, Phase, Seen, Successor};
+use graveyard::sessions::{Agent, Session, SessionId, Store};
 use rusqlite::Connection;
 use std::sync::{Arc, Barrier};
 use tempfile::TempDir;
@@ -362,4 +362,169 @@ fn old_retired_rows_and_stale_diagnostics_are_pruned() {
     let health = store.health_status().unwrap();
     assert!(health.contains_key("watcher"));
     assert!(!health.contains_key(&format!("terminal.{KEY}")));
+}
+
+// ---- handing a session to another agent ------------------------------------
+
+/// What `agent` would report from a new process: conversation `id`, owner `owner`.
+fn reported(root: &TempDir, agent: Agent, id: u128, owner: &str) -> Capture {
+    Capture {
+        session: Session::new(
+            KEY.into(),
+            agent,
+            &Uuid::from_u128(id).to_string(),
+            root.path().into(),
+        )
+        .unwrap(),
+        shell_key: "300:3500000".into(),
+        owner_key: owner.into(),
+        executable: "/usr/bin/true".into(),
+        options: Vec::new(),
+    }
+}
+
+fn successor(agent: Agent, conversation: Option<u128>) -> Successor {
+    Successor {
+        agent,
+        conversation: conversation.map(|id| SessionId::from(Uuid::from_u128(id))),
+    }
+}
+
+#[test]
+fn a_hand_over_changes_the_saved_conversation_only_when_the_successor_reports() {
+    let (root, store, capture) = fixture();
+    store.capture(&capture).unwrap();
+    assert_eq!(
+        store
+            .hand_over(KEY, LAUNCHER, &successor(Agent::Codex, None))
+            .unwrap(),
+        Decision::Launch
+    );
+    // Until the successor reports, the row is a claim on the outgoing
+    // conversation. A hand-over that stops here has lost nothing.
+    let waiting = store.binding(KEY).unwrap().unwrap();
+    assert_eq!(waiting.phase, Phase::Claim);
+    assert_eq!(waiting.session, capture.session);
+    // It starts a new conversation, so the first one it reports is taken.
+    let theirs = reported(&root, Agent::Codex, 2, "301:4000000");
+    assert_eq!(store.capture(&theirs).unwrap(), CaptureOutcome::Stored);
+    let now = store.binding(KEY).unwrap().unwrap();
+    assert_eq!(now.phase, Phase::Active);
+    assert_eq!(now.session, theirs.session);
+    assert_eq!(now.owner_key, "301:4000000");
+    assert_eq!(now.claimant, "");
+    // From here it is an ordinary session of that agent.
+    assert_eq!(store.capture(&theirs).unwrap(), CaptureOutcome::Unchanged);
+    assert_eq!(store.claim(KEY, LAUNCHER).unwrap(), Decision::Launch);
+    let other = reported(&root, Agent::Codex, 7, "302:5000000");
+    assert_eq!(store.capture(&other).unwrap(), CaptureOutcome::Mismatch);
+    assert_eq!(store.binding(KEY).unwrap().unwrap().session, theirs.session);
+}
+
+#[test]
+fn a_hand_over_takes_the_conversation_it_named_and_no_other() {
+    // Each case: who the claim waits for, and a report that is not that.
+    let cases = [
+        // Another agent than the one named.
+        (successor(Agent::Codex, None), Agent::Claude, 9),
+        // The agent named, with another conversation than the one it holds.
+        (successor(Agent::Codex, Some(2)), Agent::Codex, 3),
+    ];
+    for (waits_for, agent, id) in cases {
+        let (root, store, capture) = fixture();
+        store.capture(&capture).unwrap();
+        store.hand_over(KEY, LAUNCHER, &waits_for).unwrap();
+        let wrong = reported(&root, agent, id, "301:4000000");
+        assert_eq!(store.capture(&wrong).unwrap(), CaptureOutcome::Mismatch);
+        let kept = store.binding(KEY).unwrap().unwrap();
+        assert_eq!(kept.phase, Phase::Attention);
+        assert_eq!(kept.session, capture.session, "the saved identity is kept");
+        // Once failed, the right report comes too late: a person decides next.
+        let late = reported(&root, Agent::Codex, 2, "303:6000000");
+        assert_eq!(store.capture(&late).unwrap(), CaptureOutcome::Mismatch);
+        assert_eq!(
+            store.binding(KEY).unwrap().unwrap().session,
+            capture.session
+        );
+    }
+    // The conversation it named is taken.
+    let (root, store, capture) = fixture();
+    store.capture(&capture).unwrap();
+    store
+        .hand_over(KEY, LAUNCHER, &successor(Agent::Codex, Some(2)))
+        .unwrap();
+    let named = reported(&root, Agent::Codex, 2, "301:4000000");
+    assert_eq!(store.capture(&named).unwrap(), CaptureOutcome::Stored);
+    assert_eq!(store.binding(KEY).unwrap().unwrap().session, named.session);
+}
+
+#[test]
+fn a_later_claim_forgets_the_successor_of_an_earlier_one() {
+    let (root, store, capture) = fixture();
+    store.capture(&capture).unwrap();
+    store
+        .hand_over(KEY, LAUNCHER, &successor(Agent::Codex, None))
+        .unwrap();
+    // The successor never started. A person asks for the session back.
+    assert!(
+        store
+            .fail_claim(KEY, LAUNCHER, "Could not resume: no such agent")
+            .unwrap()
+    );
+    assert_eq!(store.retry(Some(KEY)).unwrap(), 1);
+    assert_eq!(store.claim(KEY, LAUNCHER).unwrap(), Decision::Launch);
+    // This claim waits for the saved conversation again, and for nothing else.
+    let stray = reported(&root, Agent::Codex, 2, "301:4000000");
+    assert_eq!(store.capture(&stray).unwrap(), CaptureOutcome::Mismatch);
+    assert_eq!(
+        store.binding(KEY).unwrap().unwrap().session,
+        capture.session
+    );
+    // And only one launcher holds a hand-over, as with any claim.
+    let (_root, store, capture) = fixture();
+    store.capture(&capture).unwrap();
+    let to = successor(Agent::Codex, None);
+    assert_eq!(
+        store.hand_over(KEY, LAUNCHER, &to).unwrap(),
+        Decision::Launch
+    );
+    assert_eq!(
+        store.hand_over(KEY, "201:1", &to).unwrap(),
+        Decision::Nothing
+    );
+}
+
+#[test]
+fn a_state_file_from_before_hand_overs_gains_what_they_need() {
+    let (root, store, capture) = fixture();
+    store.capture(&capture).unwrap();
+    let db = || Connection::open(store.path()).unwrap();
+    let tables = |name: &str| -> i64 {
+        db().query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+            [name],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let version = || -> u32 {
+        db().pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap()
+    };
+    // A file written by an earlier build has no place for a successor.
+    assert_eq!(tables("successors"), 0);
+    let before = version();
+    store
+        .hand_over(KEY, LAUNCHER, &successor(Agent::Codex, None))
+        .unwrap();
+    assert_eq!(tables("successors"), 1);
+    // The version is the same, so an earlier build still opens the file.
+    assert_eq!(version(), before);
+    let theirs = reported(&root, Agent::Codex, 2, "301:4000000");
+    assert_eq!(store.capture(&theirs).unwrap(), CaptureOutcome::Stored);
+    // Nothing is left waiting once the successor reported.
+    let waiting: i64 = db()
+        .query_row("SELECT count(*) FROM successors", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(waiting, 0);
 }

@@ -320,6 +320,7 @@ fn fleet(t: f64, slots: &[Who], resumed: Option<f64>) -> Snapshot {
                 running: status != Status::Saved,
                 created_at: i64::from(index),
                 workers,
+                held_by: Vec::new(),
             }
         })
         .collect();

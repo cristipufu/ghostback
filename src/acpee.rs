@@ -557,9 +557,31 @@ impl Teardown {
 /// then given a moment to exit. A missing directory or daemon is not an error.
 /// A mismatch is reported and the process is left running.
 pub fn stop_daemon(coordinator_dir: &Path) -> Result<()> {
+    let Some(daemon) = recorded_daemon(coordinator_dir)? else {
+        return Ok(());
+    };
+    #[cfg(unix)]
+    {
+        let key = daemon.key();
+        native::signal(&key, libc::SIGTERM);
+        let asked = std::time::Instant::now();
+        while native::alive(&key) && asked.elapsed() < DAEMON_EXIT {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    Ok(())
+}
+
+/// The daemon acpee recorded for this coordinator, while it is running.
+///
+/// `None` when there is no record or the daemon already exited. The recorded
+/// pid counts only while it is an `acpee` process whose arguments name this
+/// coordinator's directory; anything else is an error, and nothing is assumed
+/// about that process.
+fn recorded_daemon(coordinator_dir: &Path) -> Result<Option<native::Process>> {
     let info = coordinator_dir.join("daemon.json");
     let Ok(meta) = fs::symlink_metadata(&info) else {
-        return Ok(());
+        return Ok(None);
     };
     if !meta.file_type().is_file() || meta.len() > 65_536 {
         return Err(invalid(
@@ -575,7 +597,7 @@ pub fn stop_daemon(coordinator_dir: &Path) -> Result<()> {
         as u32;
     if native::brief(pid).is_err() {
         // The daemon already exited.
-        return Ok(());
+        return Ok(None);
     }
     // It is running. If it cannot be read, that is not the same as gone: a
     // daemon taken for gone would be left running with its subagents.
@@ -589,16 +611,12 @@ pub fn stop_daemon(coordinator_dir: &Path) -> Result<()> {
             "pid {pid} is not the acpee daemon for this coordinator, so it was left running"
         )));
     }
-    #[cfg(unix)]
-    {
-        let key = daemon.key();
-        native::signal(&key, libc::SIGTERM);
-        let asked = std::time::Instant::now();
-        while native::alive(&key) && asked.elapsed() < DAEMON_EXIT {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-    Ok(())
+    Ok(Some(daemon))
+}
+
+/// The pid of this coordinator's running acpee daemon, checked the same way.
+pub fn daemon_pid(coordinator_dir: &Path) -> Result<Option<u32>> {
+    Ok(recorded_daemon(coordinator_dir)?.map(|daemon| daemon.pid))
 }
 
 /// True for an `acpee` process whose arguments name this coordinator's directory.

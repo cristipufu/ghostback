@@ -748,3 +748,167 @@ fn a_grid_size_that_cannot_be_built_names_the_size_to_go_back_to() {
     assert!(outcome.error);
     assert_eq!(outcome.layout, Some(GridLayout::TwoCols));
 }
+
+// ---- handing a coordinator to the other agent ------------------------------
+
+/// Registers `client` as the viewport client of the pane on `tty`.
+fn viewport_served_by(sandbox: &Sandbox, slot: &str, key: &str, tty: &str, client: u32) {
+    let client = graveyard::native::brief(client).unwrap();
+    std::fs::write(
+        sandbox
+            .state()
+            .join("viewports")
+            .join(format!("{slot}.json")),
+        serde_json::json!({
+            "slot_id": slot,
+            "pty_id": key,
+            "attach_pid": client.pid,
+            "attach_key": client.key(),
+            "viewport_tty": tty,
+            "updated_at": graveyard::activity::now(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn wait_for_agent(sandbox: &Sandbox, key: &str, agent: Agent) {
+    wait_for(
+        &format!("{agent} to take over"),
+        Duration::from_secs(15),
+        || {
+            sandbox
+                .store
+                .binding(key)
+                .unwrap()
+                .is_some_and(|b| b.phase == Phase::Active && b.session.agent == agent)
+        },
+    );
+}
+
+#[test]
+fn handing_over_keeps_the_session_in_its_pane() {
+    let sandbox = Sandbox::new();
+    let pane = Uuid::from_u128(11);
+    let terminal = RecordingTerminal::with_panes(&[(SIDEBAR, SIDEBAR_TTY), (11, "/dev/ttys011")]);
+    let ctx = context(&sandbox, &terminal);
+    let key = launched(&sandbox, &ctx);
+    // Its pane is served by a client of this build, which waits for the new
+    // host. The test process stands in for it: it is still there afterwards.
+    // The slot the launch reserved for a pane that was never made is dropped.
+    std::fs::remove_dir_all(sandbox.state().join("viewports")).unwrap();
+    viewport(&sandbox, "g0000000001-00", &key, "/dev/ttys011");
+    ctx.refresh_surfaces().unwrap();
+    let before = (terminal.calls().len(), terminal.grids.lock().unwrap().len());
+    let outcome = effects::execute(
+        &ctx,
+        GridLayout::Single,
+        &Effect::HandOver {
+            key: key.clone(),
+            to: Agent::Codex,
+        },
+    );
+    assert_eq!(
+        outcome,
+        effects::Outcome {
+            message: Some("handing workspace to codex".into()),
+            select: Some(key.clone()),
+            ..effects::Outcome::default()
+        }
+    );
+    wait_for_agent(&sandbox, &key, Agent::Codex);
+    // Nothing was asked of the terminal: no pane closed, no grid rebuilt.
+    let after = (terminal.calls().len(), terminal.grids.lock().unwrap().len());
+    assert_eq!(after, before, "{:?}", terminal.calls());
+    assert_eq!(
+        shown(&sandbox),
+        [("g0000000001-00".to_owned(), key.clone())]
+    );
+
+    // A pane whose client left with the old host, as one started by an older
+    // build does, is closed, and the session is shown again in a new one.
+    // The stand-in for that client leaves as soon as the old host is being
+    // stopped, which is when the replacement is announced.
+    let announced = sandbox.state().join("ptys").join(format!("{key}.restart"));
+    let mut leaver = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("while [ ! -e \"$1\" ]; do sleep 0.02; done")
+        .arg("sh")
+        .arg(&announced)
+        .spawn()
+        .unwrap();
+    viewport_served_by(
+        &sandbox,
+        "g0000000001-00",
+        &key,
+        "/dev/ttys011",
+        leaver.id(),
+    );
+    let reaped = std::thread::spawn(move || leaver.wait());
+    let outcome = effects::execute(
+        &ctx,
+        GridLayout::Single,
+        &Effect::HandOver {
+            key: key.clone(),
+            to: Agent::Claude,
+        },
+    );
+    assert_eq!(
+        outcome.message.as_deref(),
+        Some("handing workspace to claude")
+    );
+    assert!(!outcome.error);
+    reaped.join().unwrap().unwrap();
+    wait_for_agent(&sandbox, &key, Agent::Claude);
+    assert!(
+        terminal.calls()[before.0..].contains(&format!("close {pane}")),
+        "{:?}",
+        terminal.calls()
+    );
+    let grids = terminal.grids.lock().unwrap();
+    assert_eq!(grids.len(), before.1 + 1, "the session got a pane again");
+    assert!(grids.last().unwrap().cells[0].command.contains(&key));
+}
+
+#[test]
+fn a_refused_hand_over_says_why_and_touches_no_pane() {
+    let sandbox = Sandbox::new();
+    let terminal = RecordingTerminal::with_panes(&[(SIDEBAR, SIDEBAR_TTY), (11, "/dev/ttys011")]);
+    let mut ctx = context(&sandbox, &terminal);
+    let key = launched(&sandbox, &ctx);
+    viewport(&sandbox, "g0000000001-00", &key, "/dev/ttys011");
+    ctx.refresh_surfaces().unwrap();
+    let before = terminal.calls().len();
+    // Claude cannot be handed to Grok. The session runs on as it was.
+    let outcome = effects::execute(
+        &ctx,
+        GridLayout::Single,
+        &Effect::HandOver {
+            key: key.clone(),
+            to: Agent::Grok,
+        },
+    );
+    assert!(outcome.error);
+    assert_eq!(
+        outcome.message.as_deref(),
+        Some("workspace: a coordinator can be handed between claude and codex for now")
+    );
+    assert_eq!(terminal.calls().len(), before);
+    assert!(runtime::live_pty(sandbox.state(), &key).is_some());
+    // Without acpee nothing is started, because the incoming agent needs it.
+    ctx.find_acpee = || None;
+    let outcome = effects::execute(
+        &ctx,
+        GridLayout::Single,
+        &Effect::HandOver {
+            key: key.clone(),
+            to: Agent::Codex,
+        },
+    );
+    assert!(outcome.error && outcome.message.unwrap().contains("acpee"));
+    let binding = sandbox.store.binding(&key).unwrap().unwrap();
+    assert_eq!(
+        (binding.phase, binding.session.agent),
+        (Phase::Active, Agent::Claude)
+    );
+}

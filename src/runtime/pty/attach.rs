@@ -311,9 +311,35 @@ pub fn run_attach(state_dir: &Path, initial_pty_id: &str, slot: Option<&str>) ->
             }
         }
         if ended {
-            break;
+            // A host that is being replaced under the same key is waited for
+            // here, so the session keeps its pane.
+            let Some(next) = replacement(state_dir, &pty_id) else {
+                break;
+            };
+            link = next;
+            let mut out = io::stdout().lock();
+            let _ = out.write_all(CLEAR_VIEWPORT);
+            let _ = out.flush();
         }
     }
     super::remove_viewport(state_dir, &slot_id);
     Ok(())
+}
+
+/// The host that replaces the one this viewport lost, once it is running.
+/// `None` when no replacement was announced, or when it did not come.
+fn replacement(state_dir: &Path, pty_id: &str) -> Option<Link> {
+    if !super::restart_expected(state_dir, pty_id) {
+        return None;
+    }
+    loop {
+        // The attempt comes before the check: the notice is withdrawn as soon
+        // as the new host is up, and that host must still be found.
+        if let Ok(link) = Link::open(state_dir, pty_id, Duration::from_millis(250)) {
+            return Some(link);
+        }
+        if !super::restart_expected(state_dir, pty_id) {
+            return None;
+        }
+    }
 }

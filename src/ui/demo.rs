@@ -47,6 +47,7 @@ fn coordinator(sample: Sample) -> Coordinator {
         running: !matches!(status, Status::Failed | Status::Saved),
         created_at: i64::from(index),
         workers: Vec::new(),
+        held_by: Vec::new(),
     }
 }
 

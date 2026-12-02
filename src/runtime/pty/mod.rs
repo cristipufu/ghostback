@@ -146,6 +146,41 @@ fn viewport_path(state_dir: &Path, slot_id: &str) -> PathBuf {
     viewports_dir(state_dir).join(format!("{slot_id}.json"))
 }
 
+/// How long a viewport waits for the host that replaces the one it lost.
+const RESTART_WINDOW_SECS: i64 = 20;
+
+fn restart_path(state_dir: &Path, pty_id: &str) -> PathBuf {
+    ptys_dir(state_dir).join(format!("{pty_id}.restart"))
+}
+
+/// Says that this session's host is about to be replaced by a new one under
+/// the same key. A viewport that sees its host end then waits for the new one
+/// in its pane, instead of leaving it. The notice lapses by itself.
+fn expect_restart(state_dir: &Path, pty_id: &str) -> Result<()> {
+    files::private_dir(&ptys_dir(state_dir))?;
+    files::atomic_write(
+        &restart_path(state_dir, pty_id),
+        unix_now().to_string().as_bytes(),
+    )
+}
+
+/// True while a replacement host is still expected for this session.
+pub(crate) fn restart_expected(state_dir: &Path, pty_id: &str) -> bool {
+    files::read(&restart_path(state_dir, pty_id), 32)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| text.trim().parse::<i64>().ok())
+        .is_some_and(|announced| unix_now().saturating_sub(announced) < RESTART_WINDOW_SECS)
+}
+
+/// The replacement host is running, or will not come. Call it after
+/// [`stop_for_replacement`], whichever way the replacement went.
+pub fn restart_settled(state_dir: &Path, pty_id: &str) {
+    if let Ok(pty_id) = valid_pty_id(pty_id) {
+        let _ = fs::remove_file(restart_path(state_dir, &pty_id));
+    }
+}
+
 fn fnv(parts: &[&[u8]]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for part in parts {
@@ -352,6 +387,14 @@ pub fn list_live_viewports(state_dir: &Path) -> Vec<ViewportBinding> {
     out
 }
 
+/// True when a running viewport client shows `pty_id`. A slot that is only
+/// reserved, for a pane whose client has not started, does not count.
+pub fn is_shown(state_dir: &Path, pty_id: &str) -> bool {
+    list_live_viewports(state_dir)
+        .iter()
+        .any(|viewport| viewport.pty_id.eq_ignore_ascii_case(pty_id) && viewport.client_alive())
+}
+
 fn read_viewport(state_dir: &Path, slot_id: &str) -> Option<ViewportBinding> {
     let bytes = files::read(&viewport_path(state_dir, slot_id), 65_536).ok()?;
     serde_json::from_slice(&bytes).ok()
@@ -536,12 +579,48 @@ pub struct Stopped {
     pub exited: bool,
 }
 
+/// Why a session is being stopped. It decides what is left behind.
+#[derive(Clone, Copy)]
+enum Leaving {
+    /// For good: its viewports leave their panes and everything it started ends.
+    ForGood,
+    /// To make room for a new host under the same key: its viewports wait for
+    /// that host, and one process is spared with everything under it.
+    ForReplacement { spare: Option<u32> },
+}
+
 /// Stops a session and everything it started. Every signal goes to a process
 /// verified by pid and birth time, or, for records from older builds, by parent
 /// link and command name.
 pub fn kill_pty(state_dir: &Path, pty_id: &str) -> Result<Stopped> {
+    stop(state_dir, pty_id, Leaving::ForGood)
+}
+
+/// Stops a session's host and agent so that a new host can take its place
+/// under the same key.
+///
+/// Its viewports are not told to leave: they wait in their panes for the new
+/// host, until [`restart_settled`] says it is running or will not come. The
+/// process `spare`, and everything under it, keeps running. That is how the
+/// acpee daemon and its subagents outlive the agent that started them: the
+/// daemon is a child of that agent's own acpee connection, and the ordinary
+/// stop would end it too.
+pub fn stop_for_replacement(state_dir: &Path, pty_id: &str, spare: Option<u32>) -> Result<Stopped> {
+    stop(state_dir, pty_id, Leaving::ForReplacement { spare })
+}
+
+fn stop(state_dir: &Path, pty_id: &str, leaving: Leaving) -> Result<Stopped> {
     let pty_id = valid_pty_id(pty_id)?;
-    detach_pty(state_dir, &pty_id)?;
+    let spare = match leaving {
+        Leaving::ForGood => {
+            detach_pty(state_dir, &pty_id)?;
+            None
+        }
+        Leaving::ForReplacement { spare } => {
+            expect_restart(state_dir, &pty_id)?;
+            spare
+        }
+    };
     let Some(meta) = read_meta(state_dir, &pty_id) else {
         return Ok(Stopped::default());
     };
@@ -552,7 +631,10 @@ pub fn kill_pty(state_dir: &Path, pty_id: &str) -> Result<Stopped> {
     let (child_key, host_key) = verified_keys(&meta);
     // Named while the tree is intact: once the first process is gone its
     // descendants can no longer be told apart from anything else.
-    let tree = child_key.as_deref().map(session_tree).unwrap_or_default();
+    let tree = child_key
+        .as_deref()
+        .map(|child| session_tree(child, spare))
+        .unwrap_or_default();
     // The host is told first, so it never takes the stop for the session's own end.
     if let Some(host) = &host_key {
         stopped.signalled_host = native::signal(host, libc::SIGTERM);
@@ -591,8 +673,9 @@ pub fn kill_pty(state_dir: &Path, pty_id: &str) -> Result<Stopped> {
     Ok(stopped)
 }
 
-/// Every process below the session's first one, as `pid:birth` keys.
-fn session_tree(child_key: &str) -> Vec<String> {
+/// Every process below the session's first one, as `pid:birth` keys. The
+/// process `spare`, and whatever is below it, is left out.
+fn session_tree(child_key: &str, spare: Option<u32>) -> Vec<String> {
     let (Some(root), Ok(table)) = (native::key_pid(child_key), native::process_table()) else {
         return Vec::new();
     };
@@ -607,6 +690,7 @@ fn session_tree(child_key: &str) -> Vec<String> {
         for pid in &level {
             for child in table.children.get(pid).into_iter().flatten() {
                 if *child != own
+                    && Some(*child) != spare
                     && let Ok(info) = native::brief(*child)
                 {
                     keys.push(info.key());

@@ -503,7 +503,7 @@ fn a_copied_session_variable_is_not_an_identity() {
 }
 
 #[test]
-fn turn_events_map_to_activity_only_for_harnesses_that_report_both_ends() {
+fn turn_events_map_to_activity_for_harnesses_that_report_both_ends() {
     use graveyard::activity::{self, Turn};
     let turn = |agent: Agent, payload: Value| activity::turn_for_event(agent, &payload);
     let event = |name: &str| json!({ "hook_event_name": name });
@@ -548,10 +548,25 @@ fn turn_events_map_to_activity_only_for_harnesses_that_report_both_ends() {
     ] {
         assert_eq!(turn(Agent::Claude, idle), None);
     }
-    // Codex reports the start of a turn and never its end, so it is not trusted for either.
-    assert_eq!(turn(Agent::Codex, event("UserPromptSubmit")), None);
+    // Codex reports both ends of a turn too. An agent that reports neither maps to nothing.
+    assert_eq!(
+        turn(Agent::Codex, event("UserPromptSubmit")),
+        Some(Turn::Working)
+    );
+    assert_eq!(turn(Agent::Codex, event("Stop")), Some(Turn::Waiting));
+    assert_eq!(turn(Agent::Grok, event("UserPromptSubmit")), None);
 
     let root = TempDir::new().unwrap();
+    // Codex asks the person to approve each hook, so the one that ends a turn
+    // may not run yet. Its word counts once it has reported an end.
+    assert!(activity::trusted(root.path(), Agent::Claude));
+    assert!(!activity::trusted(root.path(), Agent::Codex));
+    activity::trust(root.path(), Agent::Codex);
+    assert!(activity::trusted(root.path(), Agent::Codex));
+    // An agent that cannot report turns is never trusted with them.
+    activity::trust(root.path(), Agent::Grok);
+    assert!(!activity::trusted(root.path(), Agent::Grok));
+
     let key = Uuid::from_u128(3).to_string();
     activity::record(root.path(), &key, Turn::Waiting, "").unwrap();
     let first = activity::load(root.path(), &key).unwrap();
@@ -944,7 +959,7 @@ fn a_coordinator_command_carries_its_wiring_and_only_safe_options() {
 
     // A fresh Codex coordinator: its own server, the acpee MCP, and no resume.
     let codex = Launch::new(key.clone(), Agent::Codex, cwd.clone());
-    let fresh = codex.command(&state, &acpee, None, &shell).unwrap();
+    let fresh = codex.command(&state, &acpee, None, None, &shell).unwrap();
     let (ran_in, argv) = run_coordinator_command(&root, &fresh);
     assert_eq!(ran_in.canonicalize().unwrap(), cwd.canonicalize().unwrap());
     assert!(!root.path().join("no").exists() && !cwd.join("no").exists());
@@ -970,6 +985,7 @@ fn a_coordinator_command_carries_its_wiring_and_only_safe_options() {
                 session_id: &id,
                 options: &saved,
             }),
+            None,
             &shell,
         )
         .unwrap();
@@ -1002,6 +1018,7 @@ fn a_coordinator_command_carries_its_wiring_and_only_safe_options() {
                 session_id: &agy_id,
                 options: &saved,
             }),
+            None,
             &shell,
         )
         .unwrap();
@@ -1026,13 +1043,14 @@ fn a_coordinator_command_carries_its_wiring_and_only_safe_options() {
                     session_id: &claude_id,
                     options: &unsafe_options,
                 }),
+                None,
                 &shell,
             )
             .is_err()
     );
     assert!(
         Launch::new("not-a-uuid".into(), Agent::Claude, PathBuf::from("/"))
-            .command(&state, &acpee, None, &shell)
+            .command(&state, &acpee, None, None, &shell)
             .is_err()
     );
 }
@@ -1068,7 +1086,7 @@ fn every_coordinator_reads_back_as_interactive_and_resumes_with_the_same_options
             argv
         };
 
-        let fresh = as_process(&launch.command(&state, &acpee, None, &shell).unwrap());
+        let fresh = as_process(&launch.command(&state, &acpee, None, None, &shell).unwrap());
         assert!(interactive(agent, &fresh), "{agent}: {fresh:?}");
         // Nothing of the wiring is kept as an option of the person's own.
         let kept = replay_options(agent, &fresh).unwrap();
@@ -1087,6 +1105,7 @@ fn every_coordinator_reads_back_as_interactive_and_resumes_with_the_same_options
                         session_id: &id,
                         options: &kept,
                     }),
+                    None,
                     &shell,
                 )
                 .unwrap(),
@@ -1105,6 +1124,7 @@ fn every_coordinator_reads_back_as_interactive_and_resumes_with_the_same_options
                         session_id: &id,
                         options: &replay_options(agent, &resumed).unwrap(),
                     }),
+                    None,
                     &shell,
                 )
                 .unwrap(),

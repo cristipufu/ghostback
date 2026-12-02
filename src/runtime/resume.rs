@@ -10,8 +10,8 @@ use std::path::Path;
 
 use super::launch::{Launch, ResumeTarget, Shell};
 use super::pty::{self, PtyMeta};
-use crate::lifecycle::{Binding, Decision, Phase};
-use crate::sessions::Store;
+use crate::lifecycle::{Binding, Decision, Phase, Successor};
+use crate::sessions::{Agent, Store};
 use crate::{Result, activity, capture, enroll, invalid, native};
 
 #[derive(Debug)]
@@ -59,6 +59,17 @@ pub fn resumable(store: &Store) -> Result<Vec<Binding>> {
         .collect())
 }
 
+/// The agent a new host starts in place of the saved one, after a hand-over.
+#[derive(Clone, Copy, Debug)]
+pub struct Incoming<'a> {
+    pub agent: Agent,
+    /// The conversation that agent already holds in this thread, with the
+    /// options it ran with. `None` starts it on a new conversation.
+    pub seat: Option<ResumeTarget<'a>>,
+    /// Its first prompt.
+    pub prompt: &'a str,
+}
+
 /// Starts a new host for `binding` and asks its agent to reopen the saved conversation.
 pub fn resume(
     store: &Store,
@@ -66,6 +77,23 @@ pub fn resume(
     acpee: &Path,
     shell: &Shell,
     binding: &Binding,
+) -> Result<Resumed> {
+    start(store, exe, acpee, shell, binding, None)
+}
+
+/// Starts a new host for a coordinator none of whose processes are running.
+///
+/// Without `incoming` the saved agent reopens the saved conversation. With it,
+/// that agent starts instead: the row keeps the saved conversation and the
+/// claim names its successor, so the row changes hands only when the incoming
+/// agent reports, and a start that fails leaves the saved one resumable.
+pub(super) fn start(
+    store: &Store,
+    exe: &Path,
+    acpee: &Path,
+    shell: &Shell,
+    binding: &Binding,
+    incoming: Option<Incoming<'_>>,
 ) -> Result<Resumed> {
     let state_dir = &store.directory;
     let key = &binding.session.terminal_key;
@@ -88,29 +116,41 @@ pub fn resume(
     // A marker left by the previous run would read as this resume having exited.
     clear_exit(state_dir, key);
     let claimant = native::brief(std::process::id())?.key();
-    if store.claim(key, &claimant)? != Decision::Launch {
+    let claimed = match incoming {
+        Some(incoming) => store.hand_over(
+            key,
+            &claimant,
+            &Successor {
+                agent: incoming.agent,
+                conversation: incoming.seat.map(|seat| seat.session_id.clone()),
+            },
+        )?,
+        None => store.claim(key, &claimant)?,
+    };
+    if claimed != Decision::Launch {
         return Ok(Resumed::Skipped("another process is resuming it".into()));
     }
     // What the previous process last said about its turn is not true of this one.
     activity::forget(state_dir, key);
+    let (agent, target, prompt) = match incoming {
+        Some(incoming) => (incoming.agent, incoming.seat, Some(incoming.prompt)),
+        None => (
+            binding.session.agent,
+            Some(ResumeTarget {
+                session_id: &binding.session.session_id,
+                options: &binding.options,
+            }),
+            None,
+        ),
+    };
     let launch = Launch {
-        agent: binding.session.agent,
+        agent,
         cwd: cwd.clone(),
-        ..launched.unwrap_or_else(|| Launch::new(key.clone(), binding.session.agent, cwd))
+        ..launched.unwrap_or_else(|| Launch::new(key.clone(), agent, cwd))
     };
     let started = launch
         .prepare(state_dir, acpee)
-        .and_then(|()| {
-            launch.command(
-                state_dir,
-                acpee,
-                Some(ResumeTarget {
-                    session_id: &binding.session.session_id,
-                    options: &binding.options,
-                }),
-                shell,
-            )
-        })
+        .and_then(|()| launch.command(state_dir, acpee, target, prompt, shell))
         .and_then(|command| {
             pty::spawn_host(
                 exe,

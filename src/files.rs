@@ -171,6 +171,31 @@ pub fn sweep_temporaries(folder: &Path, older_than: std::time::Duration) {
     }
 }
 
+/// Adds `line` to a file only this account can read, creating it if needed.
+///
+/// The line goes down in one write, so two processes that finish together do
+/// not interleave. A file that already holds `limit` bytes is left as it is.
+/// A symbolic link in its place is refused.
+pub fn append_private(path: &Path, line: &[u8], limit: u64) -> Result<()> {
+    let mut options = OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(invalid(format!("{} is not a regular file", path.display())));
+    }
+    if meta.len() < limit {
+        file.write_all(line)?;
+    }
+    Ok(())
+}
+
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()

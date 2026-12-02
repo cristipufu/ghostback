@@ -1,14 +1,17 @@
 //! Coordinator sessions: launch commands, detachable pty hosting, and resume.
 
+pub mod handover;
 pub mod launch;
 pub mod pty;
 pub mod resume;
 
-pub use launch::{Launch, Shell, coordinator_dir};
+pub use handover::{Handed, hand_over};
+pub use launch::{Launch, ResumeTarget, Shell, coordinator_dir};
 pub use pty::{
     PtyMeta, Stopped, ViewportBinding, attach_command, close_all_viewports, close_viewport,
-    detach_pty, kill_pty, list_live_ptys, list_live_viewports, live_pty, reassign_viewport,
-    reserve_viewport, run_attach, run_host, spawn_host, swap_viewports, sweep_sockets,
+    detach_pty, is_shown, kill_pty, list_live_ptys, list_live_viewports, live_pty,
+    reassign_viewport, reserve_viewport, restart_settled, run_attach, run_host, spawn_host,
+    stop_for_replacement, swap_viewports, sweep_sockets,
 };
 pub use resume::{Resumed, resumable, resume, retry};
 

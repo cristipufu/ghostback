@@ -3,7 +3,9 @@
 //! Every phase change is one guarded statement or one immediate transaction. A
 //! caller states the phase and owner it observed; the write applies only when the
 //! row still matches, so a slow observer cannot undo a newer fact.
-use crate::sessions::{Session, Store, canonical_terminal_key, persist_session, session_from_row};
+use crate::sessions::{
+    Agent, Session, SessionId, Store, canonical_terminal_key, persist_session, session_from_row,
+};
 use crate::{FaultKind, Result, fault, invalid};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -107,6 +109,65 @@ impl CaptureOutcome {
 pub enum Decision {
     Nothing,
     Launch,
+}
+
+/// The agent a claim waits for after a person handed the session over: that
+/// agent's conversation, in place of the saved one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Successor {
+    pub agent: Agent,
+    /// The conversation it is asked to reopen. `None` when it starts a new
+    /// one, which is then the first one it reports.
+    pub conversation: Option<SessionId>,
+}
+
+impl Successor {
+    /// True when a reported conversation is the one this claim waits for.
+    fn is(&self, agent: Agent, session_id: &str) -> bool {
+        self.agent == agent
+            && self
+                .conversation
+                .as_ref()
+                .is_none_or(|expected| expected.as_str() == session_id)
+    }
+}
+
+/// Who a claim waits for, when that is not the saved conversation. A row
+/// lives from the claim that names a successor to the next claim on the same
+/// session or to the successor's first report, whichever comes first.
+///
+/// The table was added after the first release. It does not change what an
+/// older build reads, so the schema version stays, and it is created on the
+/// first write that needs it.
+pub(crate) const SUCCESSORS: &str = "
+    CREATE TABLE IF NOT EXISTS successors (
+        terminal_key TEXT PRIMARY KEY,
+        agent TEXT NOT NULL,
+        session_id TEXT NOT NULL DEFAULT ''
+    );
+";
+
+/// The successor the claim on `key` waits for, if it names one.
+fn successor(tx: &rusqlite::Transaction<'_>, key: &str) -> Result<Option<Successor>> {
+    tx.execute_batch(SUCCESSORS)?;
+    let row = tx
+        .query_row(
+            "SELECT agent,session_id FROM successors WHERE terminal_key=?1",
+            [key],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    row.map(|(agent, id)| {
+        let agent = Agent::parse(&agent)?;
+        let conversation = (!id.is_empty())
+            .then(|| SessionId::new(agent, &id))
+            .transpose()?;
+        Ok(Successor {
+            agent,
+            conversation,
+        })
+    })
+    .transpose()
 }
 
 /// The row state a caller observed before asking for a transition.
@@ -281,10 +342,19 @@ impl Store {
             return Ok(CaptureOutcome::IgnoredStale);
         }
         let session_id = capture.session.session_id.to_string();
+        // A person handed this session to another agent. The claim then waits
+        // for that agent's conversation, not the saved one, and the saved one
+        // is replaced only now, when the new one is reported.
+        let handed_over = current
+            .as_ref()
+            .is_some_and(|(phase, ..)| phase == Phase::Claim.as_str())
+            && successor(&tx, &terminal_key)?
+                .is_some_and(|successor| successor.is(capture.session.agent, &session_id));
         if let Some((phase, _, _, _, _, claimant, agent, id, _)) = &current
             && matches!(phase.as_str(), "claim" | "attention")
             && !claimant.is_empty()
             && (agent != capture.session.agent.name() || id != &session_id)
+            && !handed_over
         {
             // The reason is written once, when the resume fails. A row already
             // marked keeps the reason it has and costs no further write.
@@ -336,6 +406,13 @@ impl Store {
                 options
             ],
         )?;
+        if handed_over {
+            // The hand-over is done. Nothing further is accepted in its name.
+            tx.execute(
+                "DELETE FROM successors WHERE terminal_key=?1",
+                [&terminal_key],
+            )?;
+        }
         tx.commit()?;
         Ok(CaptureOutcome::Stored)
     }
@@ -345,21 +422,56 @@ impl Store {
     /// A row already in `claim` is left alone: the watcher decides when a claim
     /// went stale, so two launchers racing at startup cannot fail each other.
     pub fn claim(&self, key: &str, claimant: &str) -> Result<Decision> {
+        self.claim_for(key, claimant, None)
+    }
+
+    /// Takes the same exclusive right, to start `successor` in place of the
+    /// saved agent. The saved conversation stays in the row until the
+    /// successor reports its own, so a hand-over that fails loses nothing.
+    pub fn hand_over(&self, key: &str, claimant: &str, successor: &Successor) -> Result<Decision> {
+        self.claim_for(key, claimant, Some(successor))
+    }
+
+    /// One transaction: the claim, and who it waits for. A claim without a
+    /// successor waits for the saved conversation, whatever an earlier claim
+    /// on this row was waiting for.
+    fn claim_for(
+        &self,
+        key: &str,
+        claimant: &str,
+        successor: Option<&Successor>,
+    ) -> Result<Decision> {
         let key = canonical_terminal_key(key);
-        let db = self
+        let mut db = self
             .connect(true)?
             .ok_or_else(|| invalid("state unavailable"))?;
-        let claimed = db.execute(
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let claimed = tx.execute(
             "UPDATE runtime SET phase='claim',claim_shell=?2,seen_at=unixepoch(),
              reason='Waiting for exact conversation acknowledgement.'
              WHERE terminal_key=?1 AND phase IN ('active','retry')",
             params![key, claimant],
         )?;
-        Ok(if claimed == 1 {
-            Decision::Launch
-        } else {
-            Decision::Nothing
-        })
+        if claimed != 1 {
+            return Ok(Decision::Nothing);
+        }
+        tx.execute_batch(SUCCESSORS)?;
+        tx.execute("DELETE FROM successors WHERE terminal_key=?1", [&key])?;
+        if let Some(successor) = successor {
+            tx.execute(
+                "INSERT INTO successors (terminal_key,agent,session_id) VALUES (?1,?2,?3)",
+                params![
+                    key,
+                    successor.agent.name(),
+                    successor
+                        .conversation
+                        .as_ref()
+                        .map_or("", SessionId::as_str)
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Decision::Launch)
     }
 
     /// Fails a claim this caller holds, for example when the launch itself failed.
@@ -487,6 +599,11 @@ impl Store {
                 [key],
             )?;
         }
+        tx.execute_batch(SUCCESSORS)?;
+        tx.execute(
+            "DELETE FROM successors WHERE NOT EXISTS (SELECT 1 FROM runtime WHERE runtime.terminal_key=successors.terminal_key)",
+            [],
+        )?;
         tx.commit()?;
         Ok(removed)
     }

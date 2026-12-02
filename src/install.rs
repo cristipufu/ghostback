@@ -250,10 +250,11 @@ fn string_field(object: &CstObject, name: &str) -> Option<String> {
 
 /// Events installed for one agent. Claude reports the end of a turn, a request
 /// for attention, and each finished tool, which is what lets the sidebar say
-/// who is waiting.
+/// who is waiting. Codex reports the end of a turn, with its final answer.
 fn hook_events(agent: &str) -> &'static [&'static str] {
     match agent {
         "claude" => &HOOK_EVENTS,
+        "codex" => &HOOK_EVENTS[..3],
         _ => &HOOK_EVENTS[..2],
     }
 }

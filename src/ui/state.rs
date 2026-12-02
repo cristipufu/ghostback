@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use super::canvas::Hit;
 use super::input::{Event, Key};
 use super::model::{Coordinator, Snapshot, Status};
+use crate::handoff;
 use crate::sessions::Agent;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +108,11 @@ pub enum Mode {
     ConfirmClose(String),
     /// Waiting for `y` before installing acpee for this launch.
     ConfirmInstall(LaunchRequest),
+    /// Waiting for `y` before handing this session to another agent.
+    ConfirmHandOver {
+        key: String,
+        to: Agent,
+    },
     /// Choosing a pane on the grid map for this session. `cursor` is a slot.
     Place {
         key: String,
@@ -134,6 +140,11 @@ pub enum Effect {
     Grid(GridLayout),
     /// Resume a saved or failed session now.
     Retry(String),
+    /// Stop its agent and start another one in its place, with its subagents.
+    HandOver {
+        key: String,
+        to: Agent,
+    },
 }
 
 impl Effect {
@@ -147,6 +158,7 @@ impl Effect {
             Self::Close(_) => "closing".into(),
             Self::Grid(layout) => format!("grid {}", layout.label()),
             Self::Retry(_) => "resuming".into(),
+            Self::HandOver { to, .. } => format!("handing to {}", to.name()),
         }
     }
 }
@@ -502,6 +514,19 @@ impl AppState {
                     None
                 }
             },
+            Mode::ConfirmHandOver { key, to } => match event {
+                Event::Key(Key::Char('y' | 'Y')) => self.effect(Effect::HandOver { key, to }),
+                Event::Key(Key::Ctrl('c')) => {
+                    self.quit = true;
+                    None
+                }
+                // Anything but an explicit yes keeps the agent it has.
+                Event::Key(_) => None,
+                _ => {
+                    self.mode = Mode::ConfirmHandOver { key, to };
+                    None
+                }
+            },
             Mode::Help => {
                 if !matches!(event, Event::Key(_)) {
                     self.mode = Mode::Help;
@@ -604,6 +629,16 @@ impl AppState {
                         }
                         None => None,
                     };
+                }
+                Key::Char('a') => {
+                    let asked = self
+                        .selected()
+                        .map(|coordinator| (coordinator.key.clone(), successor(coordinator)));
+                    match asked {
+                        Some((key, Ok(to))) => self.mode = Mode::ConfirmHandOver { key, to },
+                        Some((_, Err(reason))) => self.toast(reason, true),
+                        None => {}
+                    }
                 }
                 Key::Char('/') => self.mode = Mode::Filter,
                 Key::Char('?') => self.mode = Mode::Help,
@@ -714,6 +749,17 @@ impl AppState {
         }
         self.mode = Mode::New(form);
         None
+    }
+}
+
+/// The agent this coordinator can be handed to now, or why it cannot be.
+fn successor(coordinator: &Coordinator) -> Result<Agent, &'static str> {
+    let to = handoff::counterpart(coordinator.agent)
+        .ok_or("only claude and codex can be handed over for now")?;
+    match coordinator.status {
+        Status::Waiting | Status::Working | Status::Idle => Ok(to),
+        Status::Starting => Err("it is still starting"),
+        Status::Failed | Status::Exited | Status::Saved => Err("it is not running. r resumes it."),
     }
 }
 

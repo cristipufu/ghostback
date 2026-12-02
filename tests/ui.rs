@@ -59,6 +59,7 @@ fn row(index: u8, project: &str, status: Status) -> Coordinator {
         running: true,
         created_at: i64::from(index),
         workers: Vec::new(),
+        held_by: Vec::new(),
     }
 }
 
@@ -1054,6 +1055,7 @@ fn help_confirmation_and_the_new_form_fit_32_columns() {
     assert!(!help.contains('…'), "help is cut:\n{help}");
     for line in [
         "j k  move",
+        "a    hand to the other agent",
         "x    close and stop",
         "1-9  put in that slot",
         "q    quit",
@@ -1210,4 +1212,123 @@ fn the_demo_data_is_what_the_live_sidebar_can_show() {
         snapshot.coordinators[0].viewport,
         Some(Viewport { .. })
     ));
+}
+
+// ---- handing a coordinator to the other agent ------------------------------
+
+/// The rows of the question at the bottom of the frame, without their padding.
+fn question(text: &str, rows: usize) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len() - rows..]
+        .iter()
+        .map(|line| line.trim().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_asks_before_handing_a_coordinator_to_the_other_agent() {
+    let mut state = state();
+    let gateway = state.selected.clone().unwrap();
+    // api-gateway runs Claude and is waiting. Nothing is interrupted, and
+    // Codex has not held this session, so it starts from a note.
+    assert!(
+        press(&mut state, &[ch('a')]).is_empty(),
+        "asking does nothing yet"
+    );
+    assert_eq!(
+        state.mode,
+        Mode::ConfirmHandOver {
+            key: gateway.clone(),
+            to: Agent::Codex
+        }
+    );
+    let (_, text) = frame(&mut state, 32, 22);
+    assert_eq!(
+        question(&text, 3),
+        [
+            "hand api-gateway to codex?",
+            "codex gets a handoff note",
+            "y hands over   any key cancels",
+        ],
+        "{text}"
+    );
+    // Any key but y keeps the agent it has.
+    assert!(press(&mut state, &[ch('n')]).is_empty());
+    assert_eq!(state.mode, Mode::Normal);
+    // y hands it over, by key.
+    let effects = press(&mut state, &[ch('a'), ch('y')]);
+    assert_eq!(
+        effects,
+        [Effect::HandOver {
+            key: gateway,
+            to: Agent::Codex
+        }]
+    );
+    // What the footer says while it is carried out.
+    assert_eq!(effects[0].label(), "handing to codex");
+}
+
+#[test]
+fn the_hand_over_question_says_what_stops_and_what_carries_over() {
+    let mut state = state();
+    // billing runs Codex, is in a turn, and has two subagents.
+    press(&mut state, &[ch('j'), ch('a')]);
+    let (_, text) = frame(&mut state, 32, 22);
+    assert_eq!(
+        question(&text, 5),
+        [
+            "hand billing to claude?",
+            "claude gets a handoff note",
+            "codex is mid-turn and stops",
+            "its 2 subagents keep running",
+            "y hands over   any key cancels",
+        ],
+        "{text}"
+    );
+    assert!(text.lines().all(|line| text_width(line) <= 32), "{text}");
+    assert!(
+        !question(&text, 5).iter().any(|row| row.contains('…')),
+        "{text}"
+    );
+    // An agent that held the session before picks its conversation up again.
+    press(&mut state, &[key(Key::Escape)]);
+    let mut snapshot = state.snapshot.clone();
+    snapshot.coordinators[1].held_by = vec![Agent::Claude];
+    snapshot.coordinators[1].workers.truncate(1);
+    state.apply_snapshot(snapshot);
+    press(&mut state, &[ch('a')]);
+    let (_, text) = frame(&mut state, 32, 22);
+    assert_eq!(
+        question(&text, 5)[1..4],
+        [
+            "claude resumes where it left",
+            "codex is mid-turn and stops",
+            "its subagent keeps running",
+        ],
+        "{text}"
+    );
+}
+
+#[test]
+fn only_a_running_claude_or_codex_coordinator_is_handed_over() {
+    let refused = |coordinator: Coordinator| -> String {
+        let mut state = AppState::new(PathBuf::from("/"), GridLayout::Single, Agent::Claude);
+        state.apply_snapshot(Snapshot {
+            coordinators: vec![coordinator],
+            notices: Vec::new(),
+        });
+        assert!(press(&mut state, &[ch('a')]).is_empty());
+        assert_eq!(state.mode, Mode::Normal, "no question is asked");
+        state.toast.as_ref().unwrap().text.clone()
+    };
+    let mut grok = row(1, "infra", Status::Idle);
+    grok.agent = Agent::Grok;
+    assert!(refused(grok).contains("only claude and codex"));
+    assert!(refused(row(1, "api", Status::Saved)).contains("r resumes it"));
+    assert!(refused(row(1, "api", Status::Failed)).contains("r resumes it"));
+    assert!(refused(row(1, "api", Status::Starting)).contains("still starting"));
+    // With nothing selected the key does nothing at all.
+    let mut empty = AppState::new(PathBuf::from("/"), GridLayout::Single, Agent::Claude);
+    assert!(press(&mut empty, &[ch('a')]).is_empty());
+    assert!(empty.toast.is_none());
 }

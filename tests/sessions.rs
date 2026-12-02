@@ -8,8 +8,10 @@ mod common;
 
 use common::{Sandbox, test_shell, wait_for};
 use graveyard::capture::Roots;
+use graveyard::handoff::seats;
+use graveyard::handoff::thread::{self, Kind};
 use graveyard::lifecycle::Phase;
-use graveyard::runtime::{self, Launch, PtyMeta, Resumed};
+use graveyard::runtime::{self, Handed, Launch, PtyMeta, Resumed};
 use graveyard::sessions::Agent;
 use graveyard::ui::model::{self, Status};
 use graveyard::{activity, capture, enroll, native, watch};
@@ -22,11 +24,15 @@ const CONVERSATION: &str = "0195f2b0-7c10-7000-8000-00000000a001";
 const PATIENCE: Duration = Duration::from_secs(15);
 
 fn launch(sandbox: &Sandbox, key: &str) -> PtyMeta {
-    let launch = Launch::new(key.to_owned(), Agent::Claude, sandbox.workspace.clone());
+    launch_as(sandbox, key, Agent::Claude)
+}
+
+fn launch_as(sandbox: &Sandbox, key: &str, agent: Agent) -> PtyMeta {
+    let launch = Launch::new(key.to_owned(), agent, sandbox.workspace.clone());
     launch.prepare(sandbox.state(), &sandbox.acpee()).unwrap();
     enroll::enroll(sandbox.state(), key).unwrap();
     let command = launch
-        .command(sandbox.state(), &sandbox.acpee(), None, &test_shell())
+        .command(sandbox.state(), &sandbox.acpee(), None, None, &test_shell())
         .unwrap();
     runtime::spawn_host(
         sandbox.exe(),
@@ -153,7 +159,7 @@ fn an_agent_is_recognised_when_its_process_is_named_after_its_version() {
         ..test_shell()
     };
     let command = launch
-        .command(sandbox.state(), &sandbox.acpee(), None, &shell)
+        .command(sandbox.state(), &sandbox.acpee(), None, None, &shell)
         .unwrap();
     let host = runtime::spawn_host(
         sandbox.exe(),
@@ -193,7 +199,11 @@ fn an_agent_is_recognised_when_its_process_is_named_after_its_version() {
 fn an_agent_started_inside_a_coordinator_cannot_speak_for_it() {
     let sandbox = Sandbox::new();
     let other = "0195f2b0-7c10-7000-8000-00000000beef";
-    std::fs::write(sandbox.state().join("fake-script"), "UserPromptSubmit\n").unwrap();
+    std::fs::write(
+        sandbox.state().join("fake-script"),
+        "UserPromptSubmit:coordinate this\n",
+    )
+    .unwrap();
     // One nested run is a one-shot, the other is interactive. Both fire the
     // same hooks, under the same session key, with a conversation of their own.
     std::fs::write(
@@ -214,6 +224,14 @@ fn an_agent_started_inside_a_coordinator_cannot_speak_for_it() {
     // Their "stop" did not end the coordinator's turn.
     let row = model::collect(&sandbox.store, &[], false);
     assert_eq!(row.find(KEY).unwrap().status, Status::Working);
+    // And what they answered is not part of the coordinator's thread: only
+    // the session's own agent speaks in it.
+    let dir = runtime::coordinator_dir(sandbox.state(), KEY).unwrap();
+    let said: Vec<String> = thread::read(&dir)
+        .into_iter()
+        .map(|entry| entry.text)
+        .collect();
+    assert_eq!(said, ["coordinate this"]);
     // A nested agent is not a failure to report.
     let health = sandbox.store.health_status().unwrap();
     assert!(
@@ -746,4 +764,366 @@ fn a_command_for_a_session_that_is_not_running_fails_with_a_reason() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("is not running"));
     assert!(runtime::list_live_viewports(sandbox.state()).is_empty());
     let _ = Command::new("true").status();
+}
+
+// ---- handing a coordinator to another agent --------------------------------
+
+/// The conversation the stand-in reports when it runs as Codex.
+const CODEX_CONVERSATION: &str = "0195f2b0-7c10-7000-8000-00000000c0de";
+
+fn hand_over(sandbox: &Sandbox, to: Agent) -> Handed {
+    runtime::hand_over(
+        &sandbox.store,
+        sandbox.exe(),
+        &sandbox.acpee(),
+        &test_shell(),
+        KEY,
+        to,
+    )
+    .unwrap()
+}
+
+fn wait_for_agent(sandbox: &Sandbox, agent: Agent, conversation: &str) {
+    wait_for(&format!("{agent} to hold {conversation}"), PATIENCE, || {
+        sandbox.store.binding(KEY).unwrap().is_some_and(|binding| {
+            binding.phase == Phase::Active
+                && binding.session.agent == agent
+                && binding.session.session_id.as_str() == conversation
+        })
+    });
+}
+
+fn script(sandbox: &Sandbox, events: &str) {
+    std::fs::write(sandbox.state().join("fake-script"), events).unwrap();
+}
+
+/// What the agent now running was started with, one argument per line.
+fn started_with(sandbox: &Sandbox) -> Vec<String> {
+    std::fs::read_to_string(sandbox.state().join(format!("fake-argv-{KEY}")))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The stand-in daemon the first agent started, as its process key.
+fn daemon(sandbox: &Sandbox) -> String {
+    let dir = runtime::coordinator_dir(sandbox.state(), KEY).unwrap();
+    let record = dir.join("daemon.json");
+    wait_for("the stand-in daemon", PATIENCE, || record.is_file());
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+    native::brief(value["pid"].as_u64().unwrap() as u32)
+        .unwrap()
+        .key()
+}
+
+#[test]
+fn a_coordinator_is_handed_to_another_agent_and_back_with_its_team() {
+    let sandbox = Sandbox::new();
+    let dir = runtime::coordinator_dir(sandbox.state(), KEY).unwrap();
+    script(
+        &sandbox,
+        "UserPromptSubmit:add rate limiting\nStop:Done. Two files changed.\n",
+    );
+    std::fs::write(sandbox.state().join("fake-daemon"), "").unwrap();
+    let first_host = launch(&sandbox, KEY);
+    wait_for_agent(&sandbox, Agent::Claude, CONVERSATION);
+    // The hooks recorded the turn: what was asked, and the final answer.
+    wait_for("the turn to be recorded", PATIENCE, || {
+        thread::read(&dir).len() == 2
+    });
+    let recorded: Vec<(Kind, String)> = thread::read(&dir)
+        .into_iter()
+        .map(|entry| (entry.kind, entry.text))
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            (Kind::Prompt, "add rate limiting".to_owned()),
+            (Kind::Answer, "Done. Two files changed.".to_owned()),
+        ]
+    );
+    let team = daemon(&sandbox);
+    let claude = agent_process(&first_host).unwrap();
+
+    // To Codex. It has not seen this session, so it starts a new conversation
+    // on a note that holds the history.
+    script(
+        &sandbox,
+        "UserPromptSubmit:now add tests\nStop:Added four tests.\n",
+    );
+    let Handed::Started(second_host) = hand_over(&sandbox, Agent::Codex) else {
+        panic!("the hand-over was refused");
+    };
+    assert_eq!(second_host.pty_id, KEY, "the session keeps its key");
+    assert!(!first_host.host_alive() && !native::alive(&claude.key()));
+    assert!(
+        native::alive(&team),
+        "the daemon and its subagents are spared"
+    );
+    wait_for_agent(&sandbox, Agent::Codex, CODEX_CONVERSATION);
+    let argv = started_with(&sandbox);
+    let note = dir.join("handoff/001-to-codex.md");
+    let prompt = argv.last().unwrap();
+    assert!(prompt.starts_with(graveyard::handoff::MARK), "{argv:?}");
+    assert!(prompt.contains(note.to_str().unwrap()), "{prompt}");
+    assert!(!argv.iter().any(|arg| arg == "resume"), "{argv:?}");
+    let text = std::fs::read_to_string(&note).unwrap();
+    assert!(
+        text.contains("You have not seen this session before."),
+        "{text}"
+    );
+    assert!(text.contains("> add rate limiting"), "{text}");
+    assert!(text.contains("> Done. Two files changed."), "{text}");
+    // What Claude left: its conversation, and how far it had seen.
+    let left = seats::of(&dir, Agent::Claude).unwrap();
+    assert_eq!(left.conversation.as_str(), CONVERSATION);
+    assert_eq!(left.seen, 2);
+    // Codex took the prompt, answered, and did a turn of its own. The sidebar
+    // shows it as the session's agent, waiting, with Claude's seat kept.
+    wait_for("codex's turns to be recorded", PATIENCE, || {
+        thread::read(&dir).len() == 6
+    });
+    let kinds: Vec<Kind> = thread::read(&dir).iter().map(|entry| entry.kind).collect();
+    assert_eq!(
+        kinds[2..],
+        [Kind::Handoff, Kind::Answer, Kind::Prompt, Kind::Answer]
+    );
+    let snapshot = model::collect(&sandbox.store, &[], false);
+    let row = snapshot.find(KEY).unwrap();
+    assert_eq!(row.agent, Agent::Codex);
+    assert_eq!(row.status, Status::Waiting);
+    assert_eq!(row.held_by, [Agent::Claude]);
+
+    // Back to Claude. It reopens the conversation it had, and is told only
+    // what happened while it was away.
+    script(&sandbox, "");
+    let codex = agent_process(&second_host).unwrap();
+    let Handed::Started(third_host) = hand_over(&sandbox, Agent::Claude) else {
+        panic!("the hand-over was refused");
+    };
+    assert!(!second_host.host_alive() && !native::alive(&codex.key()));
+    wait_for_agent(&sandbox, Agent::Claude, CONVERSATION);
+    let argv = started_with(&sandbox);
+    let resumed = argv.iter().position(|arg| arg == "--resume").unwrap();
+    assert_eq!(argv[resumed + 1], CONVERSATION, "{argv:?}");
+    assert_eq!(resumed + 2, argv.len() - 1, "the prompt follows: {argv:?}");
+    let text = std::fs::read_to_string(dir.join("handoff/002-to-claude.md")).unwrap();
+    assert!(text.contains("You held this session before."), "{text}");
+    assert!(text.contains("> now add tests"), "{text}");
+    assert!(text.contains("> Added four tests."), "{text}");
+    assert!(
+        !text.contains("add rate limiting"),
+        "it was there for that: {text}"
+    );
+    assert!(!text.contains("I have read the note."), "{text}");
+    assert_eq!(
+        seats::of(&dir, Agent::Codex).unwrap().conversation.as_str(),
+        CODEX_CONVERSATION
+    );
+    // Two hand-overs later the same daemon is still the session's own.
+    assert!(third_host.host_alive());
+    assert!(native::alive(&team));
+    assert_eq!(
+        graveyard::acpee::daemon_pid(&dir).unwrap(),
+        native::key_pid(&team)
+    );
+    native::signal(&team, libc::SIGKILL);
+}
+
+#[test]
+fn a_hand_over_that_fails_leaves_the_outgoing_conversation_resumable() {
+    let sandbox = Sandbox::new();
+    launch(&sandbox, KEY);
+    wait_for_agent(&sandbox, Agent::Claude, CONVERSATION);
+    // The incoming agent will report a conversation, as a new one would.
+    // While the claim waits for it, the row still holds Claude's.
+    let Handed::Started(host) = hand_over(&sandbox, Agent::Codex) else {
+        panic!("the hand-over was refused");
+    };
+    wait_for_agent(&sandbox, Agent::Codex, CODEX_CONVERSATION);
+    // Back to Claude, which this time comes up on another conversation than
+    // the one it holds. That is not the session's, and is not taken.
+    let other = "0195f2b0-7c10-7000-8000-00000000beef";
+    std::fs::write(sandbox.state().join("fake-report"), other).unwrap();
+    assert!(host.host_alive());
+    let Handed::Started(_) = hand_over(&sandbox, Agent::Claude) else {
+        panic!("the hand-over was refused");
+    };
+    wait_for_phase(&sandbox, KEY, Phase::Attention);
+    let kept = sandbox.store.binding(KEY).unwrap().unwrap();
+    assert_eq!(kept.session.agent, Agent::Codex);
+    assert_eq!(kept.session.session_id.as_str(), CODEX_CONVERSATION);
+    assert!(
+        kept.reason.contains("different conversation"),
+        "{}",
+        kept.reason
+    );
+    // A person asks for the session back. What comes back is the agent and
+    // the conversation it had before the hand-over was tried.
+    std::fs::remove_file(sandbox.state().join("fake-report")).unwrap();
+    sandbox.crash(KEY);
+    let Resumed::Launched(_) = runtime::retry(
+        &sandbox.store,
+        sandbox.exe(),
+        &sandbox.acpee(),
+        &test_shell(),
+        &kept,
+    )
+    .unwrap() else {
+        panic!("the retry was skipped");
+    };
+    wait_for_agent(&sandbox, Agent::Codex, CODEX_CONVERSATION);
+    let argv = started_with(&sandbox);
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["resume", CODEX_CONVERSATION]),
+        "{argv:?}"
+    );
+    assert!(
+        !argv.iter().any(|arg| arg.contains("Graveyard handoff")),
+        "{argv:?}"
+    );
+}
+
+#[test]
+fn a_hand_over_that_cannot_happen_stops_nothing() {
+    let sandbox = Sandbox::new();
+    let dir = runtime::coordinator_dir(sandbox.state(), KEY).unwrap();
+    let host = launch(&sandbox, KEY);
+    wait_for_agent(&sandbox, Agent::Claude, CONVERSATION);
+    let untouched = |why: &str| {
+        assert!(host.host_alive() && host.child_alive(), "{why}");
+        let binding = sandbox.store.binding(KEY).unwrap().unwrap();
+        assert_eq!(binding.phase, Phase::Active, "{why}");
+        assert_eq!(binding.session.session_id.as_str(), CONVERSATION, "{why}");
+        assert!(seats::holders(&dir).is_empty(), "{why}");
+    };
+    // To itself, or to an agent that cannot take a session over.
+    for to in [Agent::Claude, Agent::Grok, Agent::Opencode] {
+        let Handed::Refused(reason) = hand_over(&sandbox, to) else {
+            panic!("handed to {to}");
+        };
+        assert!(reason.contains("between claude and codex"), "{reason}");
+        untouched(to.name());
+    }
+    // A daemon record that names some other process. Which processes to spare
+    // cannot be told, so nothing is stopped at all.
+    let mut bystander = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    std::fs::write(
+        dir.join("daemon.json"),
+        format!("{{\"pid\":{}}}", bystander.id()),
+    )
+    .unwrap();
+    let refused = runtime::hand_over(
+        &sandbox.store,
+        sandbox.exe(),
+        &sandbox.acpee(),
+        &test_shell(),
+        KEY,
+        Agent::Codex,
+    );
+    let reason = refused.unwrap_err().to_string();
+    assert!(reason.contains("not the acpee daemon"), "{reason}");
+    untouched("an unknown daemon");
+    assert!(
+        matches!(bystander.try_wait(), Ok(None)),
+        "it was not signalled"
+    );
+    bystander.kill().unwrap();
+    bystander.wait().unwrap();
+    std::fs::remove_file(dir.join("daemon.json")).unwrap();
+    // A session whose agent is not running has nothing to hand over.
+    sandbox.crash(KEY);
+    let Handed::Refused(reason) = hand_over(&sandbox, Agent::Codex) else {
+        panic!("a stopped session was handed over");
+    };
+    assert!(reason.contains("not running"), "{reason}");
+    assert_eq!(phase(&sandbox, KEY), Some(Phase::Active));
+}
+
+#[test]
+fn a_viewport_stays_in_its_pane_while_the_session_changes_hands() {
+    let sandbox = Sandbox::new();
+    launch(&sandbox, KEY);
+    wait_for_agent(&sandbox, Agent::Claude, CONVERSATION);
+    let mut viewport = Viewport::open(&sandbox, KEY, "slot-h");
+    viewport.read_until(|seen| contains(seen, CONVERSATION.as_bytes()));
+    let Handed::Started(_) = hand_over(&sandbox, Agent::Codex) else {
+        panic!("the hand-over was refused");
+    };
+    // The same client, in the same pane, now shows the incoming agent.
+    viewport.read_until(|seen| contains(seen, CODEX_CONVERSATION.as_bytes()));
+    assert!(matches!(viewport.child.try_wait(), Ok(None)));
+    let viewports = runtime::list_live_viewports(sandbox.state());
+    assert_eq!(viewports.len(), 1);
+    assert_eq!(
+        (viewports[0].slot_id.as_str(), viewports[0].pty_id.as_str()),
+        ("slot-h", KEY)
+    );
+    wait_for_agent(&sandbox, Agent::Codex, CODEX_CONVERSATION);
+
+    // A replacement that was announced and never comes does not hold the pane.
+    runtime::stop_for_replacement(sandbox.state(), KEY, None).unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(
+        matches!(viewport.child.try_wait(), Ok(None)),
+        "it is waiting"
+    );
+    runtime::restart_settled(sandbox.state(), KEY);
+    wait_for("the viewport client to leave", PATIENCE, || {
+        matches!(viewport.child.try_wait(), Ok(Some(_)))
+    });
+}
+
+#[test]
+fn codex_is_believed_about_its_turns_once_it_reported_the_end_of_one() {
+    let sandbox = Sandbox::new();
+    let dir = runtime::coordinator_dir(sandbox.state(), KEY).unwrap();
+    script(&sandbox, "UserPromptSubmit:first request\n");
+    std::fs::write(
+        sandbox.state().join("fake-late"),
+        "Stop:First answer.\nUserPromptSubmit:second request\n",
+    )
+    .unwrap();
+    launch_as(&sandbox, KEY, Agent::Codex);
+    let done = sandbox.state().join(format!("fake-done-{KEY}"));
+    wait_for("the scripted events", PATIENCE, || done.is_file());
+    wait_for_agent(&sandbox, Agent::Codex, CODEX_CONVERSATION);
+    // Codex took a prompt. The person may not have approved the hook that
+    // ends a turn, and a start with no end would read as working for ever,
+    // so nothing is claimed about its turn yet.
+    assert!(!activity::trusted(sandbox.state(), Agent::Codex));
+    assert!(activity::load(sandbox.state(), KEY).is_none());
+    let row = model::collect(&sandbox.store, &[], false);
+    assert_eq!(row.find(KEY).unwrap().status, Status::Idle);
+    // What was asked is recorded all the same.
+    let texts = |dir: &std::path::Path| -> Vec<(Kind, String)> {
+        thread::read(dir)
+            .into_iter()
+            .map(|entry| (entry.kind, entry.text))
+            .collect()
+    };
+    assert_eq!(texts(&dir), [(Kind::Prompt, "first request".to_owned())]);
+
+    // The end of a turn arrives, so that hook runs. From here Codex is
+    // believed: waiting after its answer, working after the next prompt.
+    std::fs::write(sandbox.state().join("fake-go"), "").unwrap();
+    let late = sandbox.state().join(format!("fake-late-done-{KEY}"));
+    wait_for("the late events", PATIENCE, || late.is_file());
+    assert!(activity::trusted(sandbox.state(), Agent::Codex));
+    assert_eq!(
+        activity::load(sandbox.state(), KEY).map(|now| now.turn),
+        Some(activity::Turn::Working)
+    );
+    let row = model::collect(&sandbox.store, &[], false);
+    assert_eq!(row.find(KEY).unwrap().status, Status::Working);
+    assert_eq!(
+        texts(&dir),
+        [
+            (Kind::Prompt, "first request".to_owned()),
+            (Kind::Answer, "First answer.".to_owned()),
+            (Kind::Prompt, "second request".to_owned()),
+        ]
+    );
 }

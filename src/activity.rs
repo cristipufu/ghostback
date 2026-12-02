@@ -3,7 +3,7 @@
 //! A lifecycle hook writes one small file per session. The sidebar reads it to
 //! tell "working" from "waiting for you" without guessing from the process tree.
 //! Only harnesses that report both the start and the end of a turn are trusted
-//! here; see [`reports_turns`].
+//! here; see [`reports_turns`] and [`trusted`].
 use crate::sessions::Agent;
 use crate::{Result, files, invalid};
 use serde_json::Value;
@@ -50,10 +50,34 @@ pub struct Activity {
     pub note: String,
 }
 
-/// Harnesses whose hooks mark both ends of a turn. For the others the sidebar
-/// shows a running tool or nothing, and never claims an agent is waiting.
+/// Harnesses whose hooks can mark both ends of a turn. For the others the
+/// sidebar shows a running tool or nothing, and never claims an agent is waiting.
 pub const fn reports_turns(agent: Agent) -> bool {
-    matches!(agent, Agent::Claude)
+    matches!(agent, Agent::Claude | Agent::Codex)
+}
+
+fn proof(state: &Path, agent: Agent) -> PathBuf {
+    state.join(format!("turns-reported-{}", agent.name()))
+}
+
+/// True once this agent's word about its turns can be relied on.
+///
+/// Claude Code's hooks are all installed together. Codex asks the person to
+/// approve each new hook, so the hook that ends a turn may not run yet. A
+/// start with no end would show the agent as working for ever, so Codex is
+/// believed only after it has reported the end of a turn at least once.
+pub fn trusted(state: &Path, agent: Agent) -> bool {
+    match agent {
+        Agent::Claude => true,
+        _ => reports_turns(agent) && proof(state, agent).is_file(),
+    }
+}
+
+/// Notes that `agent` reported the end of a turn. Safe to repeat.
+pub fn trust(state: &Path, agent: Agent) {
+    if agent != Agent::Claude && reports_turns(agent) && !proof(state, agent).is_file() {
+        let _ = std::fs::write(proof(state, agent), b"");
+    }
 }
 
 /// Maps a hook payload to a turn state. Events that say nothing about the turn map to `None`.
