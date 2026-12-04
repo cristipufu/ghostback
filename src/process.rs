@@ -22,11 +22,20 @@ pub struct Finished {
 struct OwnedChild {
     child: Child,
     group: bool,
+    reaped: bool,
+}
+
+impl OwnedChild {
+    fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        let status = self.child.try_wait()?;
+        self.reaped = status.is_some();
+        Ok(status)
+    }
 }
 
 impl Drop for OwnedChild {
     fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+        if !self.reaped {
             #[cfg(unix)]
             if self.group
                 && let Ok(pid) = i32::try_from(self.child.id())
@@ -100,7 +109,19 @@ pub fn output_up_to(
     timeout: Duration,
     limit: usize,
 ) -> Result<String> {
-    let done = run_to_end(program, args, &[], timeout, false, limit)?;
+    output_until_cancelled(program, args, timeout, limit, &|| false)
+}
+
+/// Runs a bounded read in its own process group and reaps it on cancellation.
+#[cfg(unix)]
+pub(crate) fn output_until_cancelled(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    limit: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String> {
+    let done = run_to_end(program, args, &[], timeout, true, limit, cancelled)?;
     if !done.success {
         return Err(invalid(format!(
             "{program} failed ({}): {}",
@@ -132,7 +153,7 @@ pub fn finished_group(
     env: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<Finished> {
-    run_to_end(program, args, env, timeout, true, MAX_OUTPUT)
+    run_to_end(program, args, env, timeout, true, MAX_OUTPUT, &|| false)
 }
 
 #[cfg(unix)]
@@ -143,7 +164,7 @@ fn run(
     timeout: Duration,
     group: bool,
 ) -> Result<String> {
-    let done = run_to_end(program, args, env, timeout, group, MAX_OUTPUT)?;
+    let done = run_to_end(program, args, env, timeout, group, MAX_OUTPUT, &|| false)?;
     if !done.success {
         return Err(invalid(format!(
             "{program} failed ({}): {}",
@@ -162,6 +183,7 @@ fn run_to_end(
     timeout: Duration,
     group: bool,
     limit: usize,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Finished> {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
@@ -181,6 +203,7 @@ fn run_to_end(
     let mut child = OwnedChild {
         child: command.spawn()?,
         group,
+        reaped: false,
     };
     let mut stdout = child
         .child
@@ -197,15 +220,21 @@ fn run_to_end(
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let (mut out_done, mut err_done) = (false, false);
     let status = loop {
+        if cancelled() {
+            return Err(
+                io::Error::new(io::ErrorKind::Interrupted, "subprocess read cancelled").into(),
+            );
+        }
         if !out_done {
             out_done = drain(&mut stdout, &mut out, limit)?;
         }
         if !err_done {
             err_done = drain(&mut stderr, &mut err, MAX_OUTPUT)?;
         }
-        if let Some(status) = child.child.try_wait()?
-            && out_done
+        // Keep ownership of the group ID while a descendant still holds a pipe.
+        if out_done
             && err_done
+            && let Some(status) = child.try_wait()?
         {
             break status;
         }
@@ -266,6 +295,17 @@ pub fn output_up_to(
 }
 
 #[cfg(not(unix))]
+pub(crate) fn output_until_cancelled(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    limit: usize,
+    _cancelled: &dyn Fn() -> bool,
+) -> Result<String> {
+    output_up_to(program, args, timeout, limit)
+}
+
+#[cfg(not(unix))]
 pub fn finished_group(
     _program: &str,
     _args: &[&str],
@@ -287,4 +327,50 @@ pub fn output_with(
     Err(invalid(
         "native process execution currently supports Unix platforms",
     ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    #[test]
+    fn cancellation_closes_pipes_held_by_a_departed_group_leaders_child() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("helper");
+        assert!(Command::new("mkfifo").arg(&path).status()?.success());
+        let pipe = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)?;
+        // The shell exits first. Its helper keeps stdout open and signals when
+        // ready through a second pipe so the test can observe its exit.
+        let result = output_until_cancelled(
+            "/bin/sh",
+            &[
+                "-c",
+                r#"(sleep 0.1; exec 3>"$1"; printf x >&3; exec sleep 6) &"#,
+                "fixture",
+                path.to_str()
+                    .ok_or_else(|| invalid("invalid fixture path"))?,
+            ],
+            Duration::from_secs(3),
+            MAX_OUTPUT,
+            &|| matches!((&pipe).read(&mut [0]), Ok(1)),
+        );
+        assert!(result.is_err_and(|e| {
+            e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted)
+        }));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match (&pipe).read(&mut [0]) {
+                Ok(0) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                _ => return Err(invalid("helper survived cancellation")),
+            }
+        }
+    }
 }

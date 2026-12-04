@@ -493,6 +493,8 @@ fn a_failed_read_of_subagents_is_told_apart_from_none() {
     // A good answer. The coordinator that never started a daemon has no
     // subagents, and acpee is not run for it.
     let acpee = FakeAcpee::new("0.3.0", &[(0, LIVE)]);
+    // A busy daemon can answer correctly after the old 1.5 second cutoff.
+    std::fs::write(acpee.root.path().join("delay"), "2").unwrap();
     let answer = read(Some(&acpee));
     assert_eq!(answer[0].0, with_daemon);
     assert_eq!(answer[0].1.as_ref().map(Vec::len), Some(3));

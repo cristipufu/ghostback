@@ -13,6 +13,7 @@ pub mod model;
 pub mod render;
 mod scroll;
 pub mod state;
+mod worker_poll;
 
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -272,6 +273,79 @@ fn print_once(store: &Store, options: &Options, out: &mut impl Write) -> Result<
     Ok(())
 }
 
+enum RefreshRequest {
+    Collect,
+    Stop,
+}
+
+/// Joins the collector and its bounded status reads on every exit path.
+struct RefreshTask {
+    sender: mpsc::Sender<RefreshRequest>,
+    collector: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for RefreshTask {
+    fn drop(&mut self) {
+        let _ = self.sender.send(RefreshRequest::Stop);
+        if let Some(collector) = self.collector.take() {
+            let _ = collector.join();
+        }
+    }
+}
+
+fn collect_snapshots(
+    reader: &Context,
+    messages: &mpsc::Sender<Message>,
+    refresh_requests: &mpsc::Receiver<RefreshRequest>,
+) {
+    let directory = reader.store.directory.clone();
+    let mut workers = worker_poll::WorkerPoller::new(move |key, stopping| {
+        crate::acpee::read_workers_with(crate::acpee::find().as_deref(), &directory, key, &|| {
+            stopping.load(Ordering::Relaxed)
+        })
+    });
+    let mut last: Option<Snapshot> = None;
+    let mut watcher_down: Option<Instant> = None;
+    let mut watcher_restarted: Option<Instant> = None;
+    loop {
+        let mut snapshot = model::collect_coordinators(&reader.store, &reader.surfaces());
+        workers.refresh(&mut snapshot, Instant::now());
+        // The watcher needs a moment to report after it starts, so a
+        // watcher that only just went quiet is not worth a line. One that
+        // stays down is started again from here, and mentioned.
+        match snapshot
+            .notices
+            .iter()
+            .position(|notice| notice == model::WATCHER_DOWN)
+        {
+            None => watcher_down = None,
+            Some(index) => {
+                let since = *watcher_down.get_or_insert_with(Instant::now);
+                if since.elapsed() < WATCHER_GRACE {
+                    snapshot.notices.remove(index);
+                } else if watcher_restarted.is_none_or(|at| at.elapsed() >= WATCHER_RETRY) {
+                    watcher_restarted = Some(Instant::now());
+                    if let Ok(home) = crate::runtime_env::home() {
+                        let _ =
+                            crate::install::ensure_watcher(&home, &reader.store.directory, false);
+                    }
+                }
+            }
+        }
+        if last.as_ref() != Some(&snapshot) {
+            last = Some(snapshot.clone());
+            if messages.send(Message::Snapshot(snapshot)).is_err() {
+                break;
+            }
+            wake();
+        }
+        match refresh_requests.recv_timeout(REFRESH_EVERY) {
+            Ok(RefreshRequest::Collect) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(RefreshRequest::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
 /// Opens the sidebar in this terminal.
 pub fn run(
     store: &Store,
@@ -290,10 +364,11 @@ pub fn run(
         state.toast(text, error);
     }
     let wake_read = wake_pipe()?;
+    let _refresh_task;
     let _guard = TerminalGuard::enter()?;
     let (messages, inbox) = mpsc::channel::<Message>();
     let (jobs, job_queue) = mpsc::channel::<Job>();
-    let (refresh, refresh_requests) = mpsc::channel::<()>();
+    let (refresh, refresh_requests) = mpsc::channel::<RefreshRequest>();
     let mut pending_jobs = 0usize;
     // Asks acpee what a close would discard, off the worker and the interface.
     let mut previewer: Option<(Arc<Context>, mpsc::Sender<Message>)> = None;
@@ -320,68 +395,19 @@ pub fn run(
                 if outcomes.send(Message::Outcome(outcome)).is_err() {
                     break;
                 }
-                let _ = nudge.send(());
+                let _ = nudge.send(RefreshRequest::Collect);
                 wake();
             }
         });
-        let reader = Arc::clone(&context);
-        std::thread::spawn(move || {
-            let mut last: Option<Snapshot> = None;
-            let mut workers = model::WorkerMemory::default();
-            let mut pass = 0usize;
-            let mut watcher_down: Option<Instant> = None;
-            let mut watcher_restarted: Option<Instant> = None;
-            loop {
-                // Subagent status costs one `acpee` run per coordinator, so it is read
-                // on every other pass and carried over in between.
-                let with_workers = pass.is_multiple_of(2);
-                pass += 1;
-                let (mut snapshot, unread) =
-                    model::collect_with(&reader.store, &reader.surfaces(), with_workers);
-                // The watcher needs a moment to report after it starts, so a
-                // watcher that only just went quiet is not worth a line. One that
-                // stays down is started again from here, and mentioned.
-                match snapshot
-                    .notices
-                    .iter()
-                    .position(|notice| notice == model::WATCHER_DOWN)
-                {
-                    None => watcher_down = None,
-                    Some(index) => {
-                        let since = *watcher_down.get_or_insert_with(Instant::now);
-                        if since.elapsed() < WATCHER_GRACE {
-                            snapshot.notices.remove(index);
-                        } else if watcher_restarted.is_none_or(|at| at.elapsed() >= WATCHER_RETRY) {
-                            watcher_restarted = Some(Instant::now());
-                            if let Ok(home) = crate::runtime_env::home() {
-                                let _ = crate::install::ensure_watcher(
-                                    &home,
-                                    &reader.store.directory,
-                                    false,
-                                );
-                            }
-                        }
-                    }
-                }
-                workers.settle(
-                    &mut snapshot,
-                    last.as_ref(),
-                    with_workers.then_some(unread.as_slice()),
-                    Instant::now(),
-                );
-                if last.as_ref() != Some(&snapshot) {
-                    last = Some(snapshot.clone());
-                    if messages.send(Message::Snapshot(snapshot)).is_err() {
-                        break;
-                    }
-                    wake();
-                }
-                match refresh_requests.recv_timeout(REFRESH_EVERY) {
-                    Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            }
-        });
+        let collector = std::thread::Builder::new()
+            .name("sidebar-refresh".into())
+            .spawn(move || {
+                collect_snapshots(&context, &messages, &refresh_requests);
+            })?;
+        _refresh_task = RefreshTask {
+            sender: refresh,
+            collector: Some(collector),
+        };
         pending_jobs += 1;
         state.busy = Some("starting".into());
         let _ = jobs.send(Job {

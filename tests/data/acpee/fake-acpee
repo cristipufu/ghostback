@@ -11,5 +11,6 @@ n=$(cat "$here/calls" 2>/dev/null || echo 0)
 echo $((n + 1)) > "$here/calls"
 echo "$*" >> "$here/args"
 [ -f "$here/reply-$n" ] || { echo 'no reply left' >&2; exit 9; }
+if [ -f "$here/delay" ]; then sleep "$(cat "$here/delay")"; fi
 cat "$here/reply-$n"
 exit "$(cat "$here/status-$n")"

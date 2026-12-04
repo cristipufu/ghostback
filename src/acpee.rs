@@ -22,7 +22,8 @@ use std::time::Duration;
 /// Oldest `acpee` release whose stdio and status CLI this app drives.
 const MIN_VERSION: (u64, u64, u64) = (0, 1, 1);
 const FORMULA: &str = "ctrlaltship/tap/acpee";
-const STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
+const COMPATIBILITY_TIMEOUT: Duration = Duration::from_millis(1500);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 /// `acpee status` carries the report of every finished task until acpee 0.4.1,
 /// so on a long run it is far larger than other output this app reads.
 const STATUS_MAX_BYTES: usize = 32 * 1_048_576;
@@ -118,7 +119,7 @@ fn candidates() -> Vec<PathBuf> {
 fn compatible(binary: &Path) -> bool {
     binary
         .to_str()
-        .and_then(|program| process::output(program, &["--version"], STATUS_TIMEOUT).ok())
+        .and_then(|program| process::output(program, &["--version"], COMPATIBILITY_TIMEOUT).ok())
         .is_some_and(|text| accepted_version(&text))
 }
 
@@ -255,30 +256,37 @@ pub fn load_workers_with(
     state_dir: &Path,
     coordinator_keys: &[String],
 ) -> Vec<(String, Option<Vec<Subagent>>)> {
-    let program = binary.and_then(Path::to_str);
     coordinator_keys
         .iter()
         .map(|key| {
-            let daemon = crate::runtime::coordinator_dir(state_dir, key)
-                .ok()
-                .filter(|dir| dir.join("daemon.json").is_file());
-            let Some(dir) = daemon else {
-                return (key.clone(), Some(Vec::new()));
-            };
-            let dir_text = dir.to_string_lossy();
-            let read = program.and_then(|program| {
-                process::output_up_to(
-                    program,
-                    &["--state-dir", dir_text.as_ref(), "status"],
-                    STATUS_TIMEOUT,
-                    STATUS_MAX_BYTES,
-                )
-                .ok()
-                .and_then(|body| read_status(&body, key))
-            });
-            (key.clone(), read)
+            (
+                key.clone(),
+                read_workers_with(binary, state_dir, key, &|| false),
+            )
         })
         .collect()
+}
+
+pub(crate) fn read_workers_with(
+    binary: Option<&Path>,
+    state_dir: &Path,
+    key: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<Subagent>> {
+    let dir = crate::runtime::coordinator_dir(state_dir, key).ok()?;
+    // An owner can hold daemon.lock before it has published discovery.
+    if !dir.join("daemon.json").try_exists().ok()? && !dir.join("daemon.lock").try_exists().ok()? {
+        return Some(Vec::new());
+    }
+    let body = process::output_until_cancelled(
+        binary?.to_str()?,
+        &["--state-dir", dir.to_str()?, "status"],
+        STATUS_TIMEOUT,
+        STATUS_MAX_BYTES,
+        cancelled,
+    )
+    .ok()?;
+    read_status(&body, key)
 }
 
 /// The subagents in one `acpee status` answer. Text that is not a status
