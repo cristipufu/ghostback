@@ -2,11 +2,12 @@
 
 Each section becomes the notes of that release.
 
-## 0.2.5
+## 0.2.6
 
 - The live sidebar now gives each acpee status command five seconds to answer. A busy coordinator can take longer than the previous 1.5-second limit, particularly when it has many workers.
 - The sidebar polls up to four coordinators independently. A slow response can no longer hold up the whole sidebar refresh. After a failed read, the last known workers remain visible for 30 seconds. A successful response restores the current rows on the next refresh.
 - Pair this release with acpee 0.4.4 so a health-check timeout from a busy daemon reaches the sidebar as a failed read. Reopening the sidebar picks up the Graveyard change. Running coordinators and workers can stay in their sessions.
+- Fixed a race in the macOS handover test that blocked publication of 0.2.5. The test now follows the outgoing host’s lifetime and cannot miss a brief restart notification.
 
 ## 0.2.4
 

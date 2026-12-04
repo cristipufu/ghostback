@@ -827,24 +827,16 @@ fn handing_over_keeps_the_session_in_its_pane() {
 
     // A pane whose client left with the old host, as one started by an older
     // build does, is closed, and the session is shown again in a new one.
-    // The stand-in for that client leaves as soon as the old host is being
-    // stopped, which is when the replacement is announced.
-    let announced = sandbox.state().join("ptys").join(format!("{key}.restart"));
-    let mut leaver = std::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg("while [ ! -e \"$1\" ]; do sleep 0.02; done")
-        .arg("sh")
-        .arg(&announced)
-        .spawn()
-        .unwrap();
+    // Use the outgoing host as the fixture's client identity. It is alive when
+    // we find the pane and reliably gone when we check it after the handover.
+    let outgoing = runtime::live_pty(sandbox.state(), &key).unwrap();
     viewport_served_by(
         &sandbox,
         "g0000000001-00",
         &key,
         "/dev/ttys011",
-        leaver.id(),
+        outgoing.host_pid,
     );
-    let reaped = std::thread::spawn(move || leaver.wait());
     let outcome = effects::execute(
         &ctx,
         GridLayout::Single,
@@ -858,7 +850,6 @@ fn handing_over_keeps_the_session_in_its_pane() {
         Some("handing workspace to claude")
     );
     assert!(!outcome.error);
-    reaped.join().unwrap().unwrap();
     wait_for_agent(&sandbox, &key, Agent::Claude);
     assert!(
         terminal.calls()[before.0..].contains(&format!("close {pane}")),
