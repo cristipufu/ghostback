@@ -2,11 +2,12 @@
 
 Each section becomes the notes of that release.
 
-## 0.2.3
+## 0.2.4
 
 - Fixed a two-line bounce at the bottom of the sidebar during diagonal trackpad scrolling. Reversing direction at either edge now moves the list immediately.
 - Scrolling to the bottom keeps the last subagent in view as workers arrive or leave, the pane resizes, or a footer message wraps. Scroll up to read and the sidebar keeps your place as rows change above you.
 - Page Up and Page Down now scroll one visible page, including through a single coordinator’s subagents. Home and End reach the first and last lines. The arrow keys and `j` / `k` still select coordinators.
+- Updated the locked `pin-project-lite` dependency to 0.2.19 after crates.io withdrew 0.2.17. The release audit caught the withdrawn dependency before 0.2.3 shipped.
 
 ## 0.2.2
 

@@ -296,7 +296,7 @@ a whole session whose host was started from a copy of the program, deletes the
 copy, and checks that a later hook is recorded and the session can be closed.
 The checks in "Run against acpee" were repeated with acpee 0.4.0.
 
-## Sidebar scrolling in 0.2.3
+## Sidebar scrolling in 0.2.4
 
 The release binary ran in demo mode in an isolated 34-column, 12-row
 pseudoterminal. At the bottom, both horizontal wheel reports kept the same
