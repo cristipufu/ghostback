@@ -5,7 +5,7 @@
 use graveyard::acpee::{Subagent, Teardown};
 use graveyard::sessions::Agent;
 use graveyard::ui::canvas::{Canvas, Hit, text_width};
-use graveyard::ui::input::{Event, Key};
+use graveyard::ui::input::{Event, Key, Parser};
 use graveyard::ui::model::{Coordinator, Snapshot, Status, Viewport};
 use graveyard::ui::state::{AppState, Effect, GridLayout, LaunchRequest, Mode, resolve_workspace};
 use graveyard::ui::{demo, render};
@@ -1184,6 +1184,150 @@ fn a_long_list_scrolls_to_keep_the_selection_visible() {
     let (_, scrolled) = frame(&mut state, 32, 12);
     assert_eq!(state.selected, chosen);
     assert!(!scrolled.contains("project-30"));
+}
+
+fn numbered_worker(number: u8) -> Subagent {
+    let name = format!("worker-{number:02}");
+    let mut worker = subagent(&name, "idle", Some(&format!("tool-{number:02}")), None);
+    worker.model = Some(format!("model-{number:02}"));
+    worker
+}
+
+fn long_worker_list() -> AppState {
+    with_subagents((1..=9).map(numbered_worker).collect())
+}
+
+fn assert_body_starts_with(text: &str, content: &str) {
+    assert!(text.lines().nth(2).unwrap().contains(content), "{text}");
+}
+
+#[test]
+fn diagonal_wheel_at_the_bottom_moves_only_on_vertical_input() {
+    let mut state = long_worker_list();
+    frame(&mut state, 34, 10);
+    press(&mut state, &[key(Key::End)]);
+    let (bottom, _) = frame(&mut state, 34, 10);
+    let mut parser = Parser::default();
+    // Horizontal left, horizontal right with Ctrl, and a downward step.
+    press(
+        &mut state,
+        &parser.feed(b"\x1b[<66;4;5M\x1b[<83;4;5M\x1b[<65;4;5M"),
+    );
+    let (still, _) = frame(&mut state, 34, 10);
+    assert!(still.render_diff(Some(&bottom)).is_empty());
+    // At the limit, an extra down and a modified up in a single read must
+    // reverse immediately, even though no frame was drawn between them.
+    press(&mut state, &parser.feed(b"\x1b[<65;4;5M\x1b[<80;4;5M"));
+    assert_body_starts_with(&frame(&mut state, 34, 10).1, "worker-07");
+}
+
+#[test]
+fn paging_and_edges_reach_one_coordinators_entire_worker_list() {
+    let mut state = long_worker_list();
+    let chosen = state.selected.clone();
+    let (_, top) = frame(&mut state, 34, 10);
+    assert_body_starts_with(&top, "culprit");
+    press(&mut state, &[key(Key::PageDown)]);
+    // Seven body lines: one title and two three-line workers.
+    assert_body_starts_with(&frame(&mut state, 34, 10).1, "worker-03");
+    press(&mut state, &[key(Key::PageUp)]);
+    assert_eq!(frame(&mut state, 34, 10).1, top);
+    press(&mut state, &[key(Key::End)]);
+    assert!(frame(&mut state, 34, 10).1.contains("model-09"));
+    press(&mut state, &[key(Key::Home)]);
+    assert_eq!(frame(&mut state, 34, 10).1, top);
+    press(&mut state, &[key(Key::End), key(Key::Up)]);
+    assert_eq!(frame(&mut state, 34, 10).1, top);
+    assert_eq!(state.selected, chosen);
+}
+
+#[test]
+fn the_bottom_follows_workers_resizes_and_a_wrapped_footer() {
+    let mut state = long_worker_list();
+    frame(&mut state, 34, 10);
+    for _ in 0..12 {
+        state.handle(Event::Scroll(1), no_hit);
+    }
+    assert!(frame(&mut state, 34, 10).1.contains("model-09"));
+    let mut next = state.snapshot.clone();
+    next.coordinators[0].workers.push(numbered_worker(10));
+    state.apply_snapshot(next.clone());
+    assert!(frame(&mut state, 34, 10).1.contains("model-10"));
+    next.coordinators[0].workers.pop();
+    state.apply_snapshot(next);
+    assert!(frame(&mut state, 34, 8).1.contains("model-09"));
+    state.toast(
+        "a long message that wraps onto several lines of a narrow sidebar",
+        true,
+    );
+    assert!(frame(&mut state, 27, 8).1.contains("model-09"));
+    assert!(frame(&mut state, 15, 4).1.contains("too small"));
+    press(&mut state, &[Event::Scroll(-1), key(Key::PageUp)]);
+    state.toast = None;
+    assert!(frame(&mut state, 34, 12).1.contains("model-09"));
+}
+
+#[test]
+fn reading_keeps_the_same_subagent_and_line_across_refreshes() {
+    let mut state = long_worker_list();
+    frame(&mut state, 34, 10);
+    for _ in 0..4 {
+        state.handle(Event::Scroll(1), no_hit);
+    }
+    assert_body_starts_with(&frame(&mut state, 34, 10).1, "tool-03");
+    let mut next = state.snapshot.clone();
+    next.coordinators[0].workers.insert(0, numbered_worker(0));
+    // A worker ID has scope within its coordinator.
+    let mut other = row(2, "other", Status::Idle);
+    other.workers = vec![numbered_worker(3)];
+    other.workers[0].current_tool = Some("unrelated tool".into());
+    next.coordinators.insert(0, other);
+    state.apply_snapshot(next.clone());
+    assert_body_starts_with(&frame(&mut state, 34, 10).1, "tool-03");
+    next.coordinators[1]
+        .workers
+        .retain(|worker| worker.id != "worker-03");
+    state.apply_snapshot(next);
+    assert_body_starts_with(&frame(&mut state, 34, 10).1, "worker-04");
+}
+
+#[test]
+fn paging_past_a_coordinator_keeps_actions_targeted_to_the_selection() {
+    let mut state = long_worker_list();
+    state
+        .snapshot
+        .coordinators
+        .insert(0, row(2, "selected", Status::Idle));
+    press(&mut state, &[key(Key::Home)]);
+    let selected = state.selected.clone().unwrap();
+    frame(&mut state, 34, 10);
+    press(&mut state, &[key(Key::PageDown)]);
+    let (_, page) = frame(&mut state, 34, 10);
+    assert!(!page.contains("selected"));
+    assert_eq!(
+        press(&mut state, &[key(Key::Enter)]),
+        vec![Effect::Show(selected)]
+    );
+}
+
+#[test]
+fn a_shortened_entry_or_empty_refresh_keeps_the_view_in_bounds() {
+    let mut state = long_worker_list();
+    frame(&mut state, 34, 10);
+    for _ in 0..3 {
+        state.handle(Event::Scroll(1), no_hit);
+    }
+    assert_body_starts_with(&frame(&mut state, 34, 10).1, "model-02");
+    let mut next = state.snapshot.clone();
+    let worker = &mut next.coordinators[0].workers[1];
+    worker.model = None;
+    worker.profile_id = "agent".into();
+    state.apply_snapshot(next.clone());
+    assert_body_starts_with(&frame(&mut state, 34, 10).1, "tool-02");
+    state.apply_snapshot(Snapshot::default());
+    assert!(frame(&mut state, 34, 10).1.contains("no coordinators yet"));
+    state.apply_snapshot(next);
+    assert_body_starts_with(&frame(&mut state, 34, 10).1, "culprit");
 }
 
 #[test]

@@ -233,11 +233,15 @@ fn sgr_mouse(params: &str, last: u8) -> Option<Event> {
     if last != b'M' {
         return None;
     }
-    if button & 64 != 0 {
-        return Some(Event::Scroll(if button & 1 == 0 { -1 } else { 1 }));
+    // SGR adds Shift, Alt and Ctrl to the button number. Only vertical
+    // wheel presses should move the list during a two-axis trackpad gesture.
+    const MODIFIERS: u16 = 4 | 8 | 16;
+    match button & !MODIFIERS {
+        0 => Some(Event::Click { col, row }),
+        64 => Some(Event::Scroll(-1)),
+        65 => Some(Event::Scroll(1)),
+        _ => None,
     }
-    // A plain left press: no motion bit, button 0.
-    (button & 32 == 0 && button & 3 == 0).then_some(Event::Click { col, row })
 }
 
 #[cfg(test)]
@@ -270,6 +274,21 @@ mod tests {
                 Event::Key(Key::Enter),
             ]
         );
+    }
+
+    #[test]
+    fn only_vertical_wheel_presses_scroll_with_any_modifier() {
+        let mut parser = Parser::default();
+        for modifiers in (0..=28).step_by(4) {
+            for (button, expected) in [(64, Some(-1)), (65, Some(1)), (66, None), (67, None)] {
+                let report = format!("\x1b[<{};8;12M", button | modifiers);
+                assert_eq!(
+                    parser.feed(report.as_bytes()),
+                    expected.map(Event::Scroll).into_iter().collect::<Vec<_>>(),
+                );
+            }
+        }
+        assert!(parser.feed(b"\x1b[<65;8;12m").is_empty());
     }
 
     #[test]

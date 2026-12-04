@@ -5,6 +5,7 @@
 
 use super::canvas::{Canvas, Color, Hit, Style, text_width, truncate, truncate_start};
 use super::model::{Coordinator, Status};
+use super::scroll::EntryRows;
 use super::state::{AppState, Loss, Mode, NewForm};
 use crate::acpee::Subagent;
 use crate::activity;
@@ -213,33 +214,52 @@ fn detail_text(coordinator: &Coordinator) -> String {
 /// One block per coordinator, the same whether it is selected or not: a title,
 /// one line of detail, and three lines per subagent. Only a failure takes more,
 /// because its reason has to be readable in full.
-fn lines<'a>(visible: &[&'a Coordinator], width: usize) -> Vec<Line<'a>> {
-    let mut out = Vec::new();
+struct ListRows<'a> {
+    lines: Vec<Line<'a>>,
+    entries: Vec<EntryRows<&'a str>>,
+}
+
+fn list_rows<'a>(visible: &[&'a Coordinator], width: usize) -> ListRows<'a> {
+    let mut lines = Vec::new();
+    let mut entries = Vec::new();
     for coordinator in visible {
-        out.push(Line::Title(coordinator));
+        let start = lines.len();
+        lines.push(Line::Title(coordinator));
         let detail = detail_text(coordinator);
         if coordinator.status == Status::Failed {
             for row in wrap(&detail, width, 3) {
-                out.push(Line::Detail(coordinator, row));
+                lines.push(Line::Detail(coordinator, row));
             }
         } else if !detail.is_empty() {
-            out.push(Line::Detail(coordinator, detail));
+            lines.push(Line::Detail(coordinator, detail));
         }
+        entries.push(EntryRows {
+            coordinator: coordinator.key.as_str(),
+            subagent: None,
+            lines: start..lines.len(),
+        });
         for worker in &coordinator.workers {
-            out.push(Line::Worker(worker));
-            out.push(Line::WorkerDoing(worker));
+            let start = lines.len();
+            lines.push(Line::Worker(worker));
+            lines.push(Line::WorkerDoing(worker));
             if let Some(detail) = worker_detail(worker, width.saturating_sub(2)) {
-                out.push(Line::WorkerDetail(detail));
+                lines.push(Line::WorkerDetail(detail));
             }
+            entries.push(EntryRows {
+                coordinator: coordinator.key.as_str(),
+                subagent: Some(worker.id.as_str()),
+                lines: start..lines.len(),
+            });
         }
     }
-    out
+    ListRows { lines, entries }
 }
 
 /// Draws the whole sidebar for `state`.
 pub fn render(state: &mut AppState, canvas: &mut Canvas) {
     let (width, height) = (canvas.width, canvas.height);
     if width < MIN_WIDTH || height < MIN_HEIGHT {
+        state.viewport.hide();
         canvas.put(0, 0, width, "too small", Style::DIM);
         return;
     }
@@ -248,9 +268,11 @@ pub fn render(state: &mut AppState, canvas: &mut Canvas) {
     let top = 2u16;
     let bottom = height.saturating_sub(footer_height);
     if bottom <= top {
+        state.viewport.hide();
         return;
     }
     if state.mode == Mode::Help {
+        state.viewport.hide();
         help(canvas, top, bottom);
         return;
     }
@@ -301,7 +323,10 @@ fn header(state: &AppState, canvas: &mut Canvas) {
 fn body(state: &mut AppState, canvas: &mut Canvas, top: u16, bottom: u16) {
     let width = canvas.width;
     let room = usize::from(bottom - top);
-    let visible = state.visible();
+    let visible = state.snapshot.matching(&state.filter);
+    let rows = list_rows(&visible, usize::from(width.saturating_sub(4)));
+    let selected = state.selected.as_deref();
+    let scroll = state.viewport.layout(&rows.entries, room, selected);
     if visible.is_empty() {
         let message = if !state.loaded {
             "loading"
@@ -316,43 +341,19 @@ fn body(state: &mut AppState, canvas: &mut Canvas, top: u16, bottom: u16) {
         }
         return;
     }
-    let selected = state.selected.clone();
     let slots: Vec<String> = state
         .snapshot
         .slots()
         .iter()
         .map(|coordinator| coordinator.key.clone())
         .collect();
-    let all = lines(&visible, usize::from(width.saturating_sub(4)));
-    // The lines of the selected coordinator, so scrolling can keep them on screen.
-    let mut span: Option<(usize, usize)> = None;
-    let mut owner: Option<&str> = None;
-    for (index, line) in all.iter().enumerate() {
-        if let Line::Title(coordinator) = line {
-            owner = Some(coordinator.key.as_str());
-        }
-        if owner.is_some() && owner == selected.as_deref() {
-            span = Some(span.map_or((index, index + 1), |(start, _)| (start, index + 1)));
-        }
-    }
-    let max_scroll = all.len().saturating_sub(room);
-    let scroll = if state.follow_selection {
-        match span {
-            Some((start, end)) if end > state.scroll + room => end.saturating_sub(room).min(start),
-            Some((start, _)) if start < state.scroll => start,
-            _ => state.scroll,
-        }
-    } else {
-        state.scroll
-    }
-    .min(max_scroll);
     let now = activity::now();
     let tick = state.tick;
-    for (offset, line) in all.iter().skip(scroll).take(room).enumerate() {
+    for (offset, line) in rows.lines.iter().skip(scroll).take(room).enumerate() {
         let y = top + offset as u16;
         match line {
             Line::Title(coordinator) => {
-                let is_selected = selected.as_deref() == Some(coordinator.key.as_str());
+                let is_selected = selected == Some(coordinator.key.as_str());
                 let slot = slots.iter().position(|key| key == &coordinator.key);
                 title_line(canvas, y, coordinator, is_selected, slot, now, tick);
                 canvas.hit_row(y, Hit::Coordinator(coordinator.key.clone()));
@@ -363,7 +364,7 @@ fn body(state: &mut AppState, canvas: &mut Canvas, top: u16, bottom: u16) {
                     Status::Waiting => Style::fg(Color::YELLOW),
                     _ => Style::DIM,
                 };
-                if selected.as_deref() == Some(coordinator.key.as_str()) {
+                if selected == Some(coordinator.key.as_str()) {
                     canvas.put(0, y, 1, "▌", Style::fg(Color::BLUE));
                 }
                 canvas.put(3, y, width.saturating_sub(4), text, style);
@@ -403,15 +404,15 @@ fn body(state: &mut AppState, canvas: &mut Canvas, top: u16, bottom: u16) {
             }
         }
     }
-    if all.len() > room && room >= 2 {
+    let total = rows.lines.len();
+    if total > room && room >= 2 {
         // A one-column scroll position mark on the right edge.
-        let thumb = (room * room / all.len()).max(1);
-        let start = scroll * (room - thumb) / max_scroll.max(1);
+        let thumb = (room * room / total).max(1);
+        let start = scroll * (room - thumb) / (total - room);
         for row in start..start + thumb {
             canvas.put(width - 1, top + row as u16, 1, "▕", Style::DIM);
         }
     }
-    state.scroll = scroll;
 }
 
 /// What an empty sidebar shows: the one key that starts something, with where

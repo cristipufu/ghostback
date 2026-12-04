@@ -2,6 +2,12 @@
 
 Each section becomes the notes of that release.
 
+## 0.2.3
+
+- Fixed a two-line bounce at the bottom of the sidebar during diagonal trackpad scrolling. Reversing direction at either edge now moves the list immediately.
+- Scrolling to the bottom keeps the last subagent in view as workers arrive or leave, the pane resizes, or a footer message wraps. Scroll up to read and the sidebar keeps your place as rows change above you.
+- Page Up and Page Down now scroll one visible page, including through a single coordinator’s subagents. Home and End reach the first and last lines. The arrow keys and `j` / `k` still select coordinators.
+
 ## 0.2.2
 
 - Graveyard now installs or upgrades acpee from the Ctrl Alt Ship Homebrew tap when you start a coordinator and approve the installation.

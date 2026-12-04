@@ -296,6 +296,18 @@ a whole session whose host was started from a copy of the program, deletes the
 copy, and checks that a later hook is recorded and the session can be closed.
 The checks in "Run against acpee" were repeated with acpee 0.4.0.
 
+## Sidebar scrolling in 0.2.3
+
+The release binary ran in demo mode in an isolated 34-column, 12-row
+pseudoterminal. At the bottom, both horizontal wheel reports kept the same
+body lines in view. A downward and an upward report sent together moved the
+list up two lines. The test supplied terminal events directly. A physical
+trackpad gesture in Ghostty still needs a hands-on check.
+
+The UI tests also exercise arriving and disappearing subagents, changing
+footer height, pane resizes, and paging through a single coordinator's
+workers while keeping actions targeted to the selected coordinator.
+
 ## Not verified
 
 None of these was run:

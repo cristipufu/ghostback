@@ -10,8 +10,11 @@ use std::time::{Duration, Instant};
 use super::canvas::Hit;
 use super::input::{Event, Key};
 use super::model::{Coordinator, Snapshot, Status};
+use super::scroll::ListViewport;
 use crate::handoff;
 use crate::sessions::Agent;
+
+const WHEEL_LINES: isize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GridLayout {
@@ -198,14 +201,13 @@ pub enum Loss {
     Unknown,
 }
 
+#[derive(Clone)]
 pub struct AppState {
     pub snapshot: Snapshot,
     /// False until the first snapshot arrives.
     pub loaded: bool,
     pub selected: Option<String>,
-    pub scroll: usize,
-    /// Keyboard movement keeps the selection on screen. The wheel does not.
-    pub follow_selection: bool,
+    pub(super) viewport: ListViewport,
     pub filter: String,
     pub mode: Mode,
     pub layout: GridLayout,
@@ -234,8 +236,7 @@ impl AppState {
             snapshot: Snapshot::default(),
             loaded: false,
             selected: None,
-            scroll: 0,
-            follow_selection: true,
+            viewport: ListViewport::default(),
             filter: String::new(),
             mode: Mode::Normal,
             layout,
@@ -270,25 +271,7 @@ impl AppState {
 
     /// Coordinators that match the filter, in display order.
     pub fn visible(&self) -> Vec<&Coordinator> {
-        let query = self.filter.trim().to_lowercase();
-        self.snapshot
-            .coordinators
-            .iter()
-            .filter(|coordinator| {
-                query.is_empty()
-                    || coordinator.project.to_lowercase().contains(&query)
-                    || coordinator.agent.name().contains(&query)
-                    || coordinator.detail.to_lowercase().contains(&query)
-                    || coordinator
-                        .branch
-                        .as_deref()
-                        .is_some_and(|branch| branch.to_lowercase().contains(&query))
-                    || coordinator
-                        .session_id
-                        .as_deref()
-                        .is_some_and(|id| id.to_lowercase().contains(&query))
-            })
-            .collect()
+        self.snapshot.matching(&self.filter)
     }
 
     pub fn selected(&self) -> Option<&Coordinator> {
@@ -432,6 +415,11 @@ impl AppState {
         self.visible().iter().position(|c| c.key == key)
     }
 
+    pub(super) fn select(&mut self, key: String) {
+        self.viewport.follow_selection(&key);
+        self.selected = Some(key);
+    }
+
     fn move_selection(&mut self, delta: isize) {
         let visible: Vec<String> = self.visible().iter().map(|c| c.key.clone()).collect();
         if visible.is_empty() {
@@ -439,8 +427,7 @@ impl AppState {
         }
         let current = self.selected_index().unwrap_or(0) as isize;
         let next = (current + delta).clamp(0, visible.len() as isize - 1) as usize;
-        self.selected = Some(visible[next].clone());
-        self.follow_selection = true;
+        self.select(visible[next].clone());
     }
 
     fn select_edge(&mut self, last: bool) {
@@ -451,8 +438,7 @@ impl AppState {
             visible.first()
         };
         if let Some(key) = target.map(|c| c.key.clone()) {
-            self.selected = Some(key);
-            self.follow_selection = true;
+            self.select(key);
         }
     }
 
@@ -464,8 +450,7 @@ impl AppState {
             .map(|offset| &visible[(start + offset) % visible.len()])
             .find(|coordinator| coordinator.status.needs_attention())
             .map(|coordinator| coordinator.key.clone())?;
-        self.selected = Some(key.clone());
-        self.follow_selection = true;
+        self.select(key.clone());
         Some(key)
     }
 
@@ -570,10 +555,18 @@ impl AppState {
                 Key::Char('q') | Key::Ctrl('c') => self.quit = true,
                 Key::Char('j') | Key::Down => self.move_selection(1),
                 Key::Char('k') | Key::Up => self.move_selection(-1),
-                Key::PageDown => self.move_selection(5),
-                Key::PageUp => self.move_selection(-5),
-                Key::Home | Key::Char('g') => self.select_edge(false),
-                Key::End | Key::Char('G') => self.select_edge(true),
+                Key::PageDown => self.viewport.page_down(),
+                Key::PageUp => self.viewport.page_up(),
+                Key::Char('g') => self.select_edge(false),
+                Key::Char('G') => self.select_edge(true),
+                Key::Home => {
+                    self.select_edge(false);
+                    self.viewport.home();
+                }
+                Key::End => {
+                    self.select_edge(true);
+                    self.viewport.end();
+                }
                 Key::Enter => return self.choose_pane(),
                 Key::Char(digit @ '1'..='9') => {
                     let slot = usize::from(digit as u8 - b'1');
@@ -679,14 +672,10 @@ impl AppState {
                     if self.selected.as_deref() == Some(key.as_str()) {
                         return self.effect(Effect::Show(key));
                     }
-                    self.selected = Some(key);
-                    self.follow_selection = true;
+                    self.select(key);
                 }
             }
-            Event::Scroll(delta) => {
-                self.follow_selection = false;
-                self.scroll = self.scroll.saturating_add_signed(isize::from(delta) * 2);
-            }
+            Event::Scroll(delta) => self.viewport.scroll_by(isize::from(delta) * WHEEL_LINES),
             // Pasted text is never run as commands.
             Event::Paste(_) => {}
         }

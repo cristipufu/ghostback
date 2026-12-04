@@ -11,6 +11,7 @@ pub mod git;
 pub mod input;
 pub mod model;
 pub mod render;
+mod scroll;
 pub mod state;
 
 use std::io::{self, IsTerminal, Write};
@@ -413,8 +414,7 @@ pub fn run(
                         state.toast(message, outcome.error);
                     }
                     if let Some(key) = outcome.select {
-                        state.selected = Some(key);
-                        state.follow_selection = true;
+                        state.select(key);
                     }
                     if let Some(layout) = outcome.layout {
                         state.layout = layout;

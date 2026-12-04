@@ -89,6 +89,27 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub(super) fn matching(&self, filter: &str) -> Vec<&Coordinator> {
+        let query = filter.trim().to_lowercase();
+        self.coordinators
+            .iter()
+            .filter(|coordinator| {
+                query.is_empty()
+                    || coordinator.project.to_lowercase().contains(&query)
+                    || coordinator.agent.name().contains(&query)
+                    || coordinator.detail.to_lowercase().contains(&query)
+                    || coordinator
+                        .branch
+                        .as_deref()
+                        .is_some_and(|branch| branch.to_lowercase().contains(&query))
+                    || coordinator
+                        .session_id
+                        .as_deref()
+                        .is_some_and(|id| id.to_lowercase().contains(&query))
+            })
+            .collect()
+    }
+
     pub fn find(&self, key: &str) -> Option<&Coordinator> {
         self.coordinators.iter().find(|c| c.key == key)
     }

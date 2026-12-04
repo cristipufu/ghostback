@@ -79,6 +79,15 @@ does not stop an agent.
 
 Rows stay in launch order. A status change never moves a row.
 
+Use the wheel or Page Up and Page Down to read through coordinators and their
+subagents. Paging moves one visible page and keeps the selected coordinator.
+Home and End select the first or last coordinator and scroll to that end of
+the list. The arrow keys and `j` / `k` move the selection by coordinator.
+
+At the bottom, the sidebar follows incoming subagents. Scroll up and it keeps
+the same agent and line at the top when rows above change. If that agent
+disappears, the sidebar shows its nearest surviving neighbor.
+
 | Mark | Meaning |
 | --- | --- |
 | `◆` | Waiting for you, with how long |

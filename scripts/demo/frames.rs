@@ -486,11 +486,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if frame == CARD_FRAME {
             // The still for the social card: the same moment in a shorter pane.
             // Drawing it must not move the list for the frames that follow.
-            let scroll = state.scroll;
             let mut short = Canvas::new(SIDEBAR_COLS, CARD_ROWS);
-            render::render(&mut state, &mut short);
+            render::render(&mut state.clone(), &mut short);
             card = rows(&short.render_diff(None), CARD_ROWS);
-            state.scroll = scroll;
         }
         let mut canvas = Canvas::new(SIDEBAR_COLS, SIDEBAR_ROWS);
         render::render(&mut state, &mut canvas);
