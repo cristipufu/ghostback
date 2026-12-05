@@ -75,8 +75,8 @@ pub fn first_prompt(from: Agent, note: &Path) -> String {
     format!(
         "{MARK} You are taking over as the coordinator of this session from {}. Before \
          anything else, read the file \"{}\". It says what was asked and done so far, what \
-         changed in the repository, and what your subagents are doing. Then follow any \
-         subagent that is still working, and otherwise wait for the person. Do not start \
+         changed in the repository, and what your subagents are doing. Continue previously assigned \
+         work, including open assignments without a live worker. Otherwise wait for the person. Do not start \
          new work on your own.",
         from.name(),
         note.display()

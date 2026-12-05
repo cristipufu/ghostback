@@ -63,7 +63,7 @@ impl Fixture {
         .unwrap();
         let mut command = Command::new("python3");
         command
-            .arg("-I")
+            .arg("-IB")
             .arg(here.join("spawn.py"))
             .args([&state, &repo])
             .arg(acpee)
@@ -316,7 +316,18 @@ fn a_hand_over_leaves_acpees_daemon_and_subagents_to_the_incoming_agent() {
     use graveyard::sessions::Agent;
     use graveyard::{enroll, native};
 
+    let expected_board = std::env::var("GRAVEYARD_TEST_WORK_ITEMS")
+        .ok()
+        .map(|value| {
+            value
+                .parse::<bool>()
+                .expect("GRAVEYARD_TEST_WORK_ITEMS is a boolean")
+        });
     let Some(acpee) = modern() else {
+        assert!(
+            expected_board.is_none(),
+            "handoff release test requires acpee"
+        );
         eprintln!("skipped: acpee 0.3.0 or newer is not installed");
         return;
     };
@@ -340,15 +351,19 @@ fn a_hand_over_leaves_acpees_daemon_and_subagents_to_the_incoming_agent() {
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::copy(here.join("bin/grok"), bin.join("grok")).unwrap();
     let quote = |path: &Path| common::quote(path);
+    // An upgrade can leave the outgoing agent connected to an older daemon.
+    let outgoing_binary = std::env::var_os("GRAVEYARD_TEST_OUTGOING_ACPEE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| acpee.clone());
     // Claude's acpee connection starts three builders and a reviewer.
     std::fs::write(
         state.join("fake-helper-claude"),
         format!(
-            "PATH={}:\"$PATH\" exec python3 -I {} \"$ACPEE_STATE_DIR\" {} {}",
+            "PATH={}:\"$PATH\" exec python3 -IB {} \"$ACPEE_STATE_DIR\" {} {} --handoff",
             quote(&bin),
             quote(&here.join("spawn.py")),
             quote(repo),
-            quote(&acpee)
+            quote(&outgoing_binary)
         ),
     )
     .unwrap();
@@ -357,7 +372,7 @@ fn a_hand_over_leaves_acpees_daemon_and_subagents_to_the_incoming_agent() {
     std::fs::write(
         state.join("fake-helper-codex"),
         format!(
-            "exec python3 -I {} \"$ACPEE_STATE_DIR\" {} {}",
+            "exec python3 -IB {} \"$ACPEE_STATE_DIR\" {} {}",
             quote(&here.join("takeover.py")),
             quote(&acpee),
             quote(&handed)
@@ -410,7 +425,12 @@ fn a_hand_over_leaves_acpees_daemon_and_subagents_to_the_incoming_agent() {
     });
     let answer: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&handed).unwrap()).unwrap();
-    assert_eq!(answer["error"], false, "{answer}");
+    let outgoing: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("fixture-ready")).unwrap()).unwrap();
+    assert_eq!(answer["assignment"], outgoing["assignment"], "{answer}");
+    if let Some(expected) = expected_board {
+        assert_eq!(answer["assignment"].is_object(), expected, "{answer}");
+    }
     assert_eq!(
         answer["agents"],
         serde_json::json!(["b-clean", "b-committed", "b-dirty", "r-dirty"])
@@ -418,9 +438,9 @@ fn a_hand_over_leaves_acpees_daemon_and_subagents_to_the_incoming_agent() {
     // And the note it was started on names them, as acpee reported them.
     let note = std::fs::read_to_string(dir.join("handoff/001-to-codex.md")).unwrap();
     for line in [
-        "- `b-clean` (builder, grok): idle",
-        "- `b-dirty` (builder, grok): idle",
-        "- `r-dirty` (reviewer, grok): idle",
+        "`b-clean` (builder, grok): idle",
+        "`b-dirty` (builder, grok): idle",
+        "`r-dirty` (reviewer, grok): idle",
     ] {
         assert!(note.contains(line), "{note}");
     }

@@ -213,7 +213,9 @@ fn written(unseen: &[Entry], returning: bool, members: Option<&[Member]>) -> Str
         unseen,
         thread: Path::new("/state/coordinators/k/thread.jsonl"),
         repository: Some("Now at `0123456789ab` on `main`.\n\nNothing is uncommitted.\n"),
-        members,
+        team: members
+            .map(|members| note::Team::from_snapshot(members.iter().cloned(), None))
+            .as_ref(),
     })
 }
 
@@ -290,12 +292,14 @@ fn a_returning_agent_is_told_what_it_missed_and_to_read_again() {
     ];
     let members = [
         Member {
+            agent_id: "agt_builder".into(),
             name: "b-limits".into(),
             role: "builder".into(),
             runs: "codex gpt-6.2-sol xhigh".into(),
             state: "running_turn".into(),
         },
         Member {
+            agent_id: "agt_reviewer".into(),
             name: "r-limits".into(),
             role: "reviewer".into(),
             runs: "claude".into(),
@@ -319,11 +323,13 @@ fn a_returning_agent_is_told_what_it_missed_and_to_read_again() {
         "{text}"
     );
     assert!(
-        text.contains("- `b-limits` (builder, codex gpt-6.2-sol xhigh): running_turn\n"),
+        text.contains(
+            "- `agt_builder` `b-limits` (builder, codex gpt-6.2-sol xhigh): running_turn\n"
+        ),
         "{text}"
     );
     assert!(
-        text.contains("- `r-limits` (reviewer, claude): waiting on an answer\n"),
+        text.contains("- `agt_reviewer` `r-limits` (reviewer, claude): waiting on an answer\n"),
         "{text}"
     );
     assert!(
@@ -334,6 +340,44 @@ fn a_returning_agent_is_told_what_it_missed_and_to_read_again() {
     let unread = written(&unseen, true, None);
     assert!(unread.contains("They could not be read"), "{unread}");
     assert!(!unread.contains("no subagents"), "{unread}");
+}
+
+#[test]
+fn the_worker_record_remains_bounded_and_quotes_each_harness_supplied_line() {
+    let member = Member {
+        agent_id: "agt_example".into(),
+        name: "fixture\n# Injected".into(),
+        role: "builder".into(),
+        runs: "x".repeat(500),
+        state: "idle".into(),
+    };
+    let text = written(&[], false, Some(&vec![member; 100]));
+    let (_, record) = text.split_once("\n---\n").unwrap();
+    assert_eq!(record.matches("> - `agt_example` `fixture").count(), 16);
+    assert_eq!(record.matches("\n> # Injected").count(), 16);
+    assert!(!record.contains("\n# Injected"));
+    assert!(record.contains("84 additional workers"));
+    assert!(record.len() < 5_000);
+}
+
+#[test]
+fn open_work_and_the_sampled_cursor_survive_a_handoff_with_no_workers() {
+    let team = note::Team::from_snapshot(std::iter::empty(), Some(412));
+    let text = note::compose(&Note {
+        from: Agent::Claude,
+        to: Agent::Codex,
+        returning: true,
+        unseen: &[],
+        thread: Path::new("thread.jsonl"),
+        repository: None,
+        team: Some(&team),
+    });
+    let (instructions, record) = text.split_once("\n---\n").unwrap();
+    assert!(instructions.contains("list_work_items") && instructions.contains("since_seq: 412"));
+    assert!(record.contains("no subagents right now"));
+    let no_read = written(&[], false, None);
+    assert!(!no_read.contains("since_seq:"));
+    assert!(no_read.contains("first take a compact snapshot"));
 }
 
 #[test]
@@ -519,6 +563,27 @@ fn the_incoming_agent_starts_on_the_prompt_and_never_keeps_it_as_an_option() {
                 .command(&state, &acpee, resume, Some(&prompt), &shell)
                 .unwrap();
             let argv = started_with(&root, agent, &command);
+            let guidance = if agent == Agent::Agy {
+                launch.prepare(&state, &acpee).unwrap();
+                std::fs::read_to_string(
+                    state
+                        .join("coordinators")
+                        .join(&key)
+                        .join("agy-workspace/AGENTS.md"),
+                )
+                .unwrap()
+            } else {
+                argv.iter()
+                    .find(|arg| arg.contains("[Graveyard]"))
+                    .expect("coordinator instructions")
+                    .clone()
+            };
+            assert!(
+                guidance.contains("work_item_id")
+                    && guidance.contains("wait_seq")
+                    && guidance.contains("arguments it advertises"),
+                "{agent}"
+            );
             // The prompt arrives whole, as the last argument, with the note's
             // path intact through two layers of quoting.
             assert_eq!(argv.last().unwrap(), &prompt, "{agent} {command}");

@@ -14,6 +14,14 @@ for line in sys.stdin:
     elif method == "session/new":
         result = {"sessionId": "fixture-session"}
     elif method == "session/prompt":
+        if frame["params"]["prompt"][0]["text"] == "pause for handoff":
+            question = {"sessionId": "fixture-session", "toolCall": {
+                "toolCallId": "verify", "title": "Verify the handoff", "kind": "execute"},
+                "options": [{"optionId": "once", "kind": "allow_once", "name": "Allow once"}]}
+            print(json.dumps({"jsonrpc": "2.0", "id": "permission",
+                              "method": "session/request_permission", "params": question}), flush=True)
+            response = json.loads(sys.stdin.readline())
+            assert response["result"]["outcome"]["optionId"] == "once"
         result = {"stopReason": "end_turn"}
     elif method == "session/set_config_option":
         print(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "unsupported"}}), flush=True)

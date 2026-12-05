@@ -274,9 +274,18 @@ pub(crate) fn read_workers_with(
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Vec<Subagent>> {
     let dir = crate::runtime::coordinator_dir(state_dir, key).ok()?;
+    worker_snapshot(binary, &dir, key, cancelled).map(|snapshot| snapshot.workers)
+}
+
+pub(crate) fn worker_snapshot(
+    binary: Option<&Path>,
+    dir: &Path,
+    key: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<WorkerSnapshot> {
     // An owner can hold daemon.lock before it has published discovery.
     if !dir.join("daemon.json").try_exists().ok()? && !dir.join("daemon.lock").try_exists().ok()? {
-        return Some(Vec::new());
+        return Some(WorkerSnapshot::default());
     }
     let body = process::output_until_cancelled(
         binary?.to_str()?,
@@ -286,7 +295,14 @@ pub(crate) fn read_workers_with(
         cancelled,
     )
     .ok()?;
-    read_status(&body, key)
+    parse_worker_snapshot(&body, key)
+}
+
+/// Workers and wait cursor sampled in one status response from this coordinator's daemon.
+#[derive(Default)]
+pub(crate) struct WorkerSnapshot {
+    pub workers: Vec<Subagent>,
+    pub seq: Option<u64>,
 }
 
 /// The subagents in one `acpee status` answer. Text that is not a status
@@ -298,17 +314,22 @@ pub fn parse_status(body: &str, coordinator_key: &str) -> Vec<Subagent> {
 /// The subagents in one `acpee status` answer, or `None` for text that is not
 /// a status. A stopped daemon is a status: it has no subagents.
 pub fn read_status(body: &str, coordinator_key: &str) -> Option<Vec<Subagent>> {
+    parse_worker_snapshot(body, coordinator_key).map(|snapshot| snapshot.workers)
+}
+
+fn parse_worker_snapshot(body: &str, coordinator_key: &str) -> Option<WorkerSnapshot> {
     let value = serde_json::from_str::<Value>(body).ok()?;
     if value.get("daemon").and_then(Value::as_str) == Some("stopped") {
-        return Some(Vec::new());
+        return Some(WorkerSnapshot::default());
     }
-    let agents = value.get("agents").and_then(Value::as_array)?;
-    Some(
-        agents
+    let agents = value.get("agents")?.as_array()?;
+    Some(WorkerSnapshot {
+        workers: agents
             .iter()
             .filter_map(|card| subagent_from_card(card, coordinator_key))
             .collect(),
-    )
+        seq: value.get("seq").and_then(Value::as_u64),
+    })
 }
 
 /// What `acpee teardown` reported, reduced to what Graveyard acts on.

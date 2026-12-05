@@ -223,6 +223,12 @@ if any step fails:
 4. Claim the row with the successor, and start the incoming agent under a new
    host with the same key and the same acpee wiring.
 
+The status sample used for the note supplies both the worker rows and the optional
+`await_events` cursor. The incoming agent discovers the tools of the connected
+daemon through MCP. It reads open work and linked reports from acpee. Graveyard
+stores the cursor in the note and keeps the worker list bounded. If the read failed
+or the daemon has no board, the hand-over can still proceed.
+
 Only the session's own agent writes to the thread. A hook from a one-shot run
 or from an agent started inside the coordinator is refused before anything is
 recorded, by the same check that keeps it from changing the turn state. So is

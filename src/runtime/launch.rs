@@ -33,11 +33,7 @@ pub fn coordinator_dir(state_dir: &Path, key: &str) -> Result<PathBuf> {
     Ok(state_dir.join("coordinators").join(id.to_string()))
 }
 
-const INSTRUCTIONS: &str = "[Graveyard]\n\
-     You are a coordinator. Subagents are ACP sessions owned by acpee, not terminals.\n\
-     Use the acpee MCP tools: list_profiles, spawn_agents, dispatch_prompts, await_events, resolve_interrupt, steer_or_cancel, inspect_agent, merge_worktree.\n\
-     Start subagents with spawn_agents. Watch them with await_events. Answer questions and permission requests with resolve_interrupt.\n\
-     Do not open more Graveyard terminals or Ghostty panes for subagents.\n";
+const INSTRUCTIONS: &str = include_str!("coordinator-instructions.md");
 
 impl Launch {
     pub fn new(key: String, agent: Agent, cwd: PathBuf) -> Self {

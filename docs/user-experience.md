@@ -53,6 +53,8 @@ Coordinators need acpee 0.1.1 or newer. If none is installed, Graveyard asks
 before running `brew install ctrlaltship/tap/acpee`, and the footer shows that
 it is installing.
 
+With an acpee 0.4.5 daemon, the coordinator can track an assignment from its first builder turn through review and merge. The same work item holds review verdicts, pending questions and the Git result. The coordinator uses compact waits for new completions and can open a single full review when it needs the findings. Older daemons use the worker workflow.
+
 ## Arrange panes
 
 The grid is the set of panes to the right of the sidebar. `m` cycles its size:
@@ -136,7 +138,10 @@ On `y`:
   one.
 - Its first prompt points it at a note Graveyard wrote for it. The note holds
   what you asked and what was answered while it was away, what git says
-  changed, and what the subagents are doing.
+  changed, and what the subagents are doing. The incoming agent checks the open
+  acpee board even when no worker is running. When the status read supplies a
+  cursor, it can pick up completions and questions that arrived during the switch.
+  The note lists up to 16 workers with their agent IDs, with waiting and running workers first.
 
 The row shows `handing to codex` until the incoming agent reports its
 conversation. An agent that is new to the folder may first ask you something

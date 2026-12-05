@@ -36,6 +36,33 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - name: Exercise coordinator handoff with current and older acpee daemons
+        if: matrix.os == 'macos-26'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          for version in 0.4.4 0.4.5; do
+            archive="acpee-v$version-aarch64-apple-darwin.tar.gz"
+            mkdir "$scratch/$version"
+            (
+              cd "$scratch/$version"
+              gh release download "v$version" --repo ctrlaltship/acpee -p "$archive" -p SHA256SUMS
+              awk -v file="$archive" '$2 == file' SHA256SUMS > selected.sha256
+              test -s selected.sha256
+              shasum -a 256 -c selected.sha256
+              tar -xzf "$archive" acpee
+              test "$(./acpee --version)" = "acpee $version"
+            )
+          done
+          export PATH="$scratch/0.4.5:$PATH"
+          handoff=a_hand_over_leaves_acpees_daemon_and_subagents_to_the_incoming_agent
+          GRAVEYARD_TEST_WORK_ITEMS=true cargo test --locked --test real_acpee "$handoff" -- --exact --ignored
+          GRAVEYARD_TEST_WORK_ITEMS=false GRAVEYARD_TEST_OUTGOING_ACPEE="$scratch/0.4.4/acpee" \
+            cargo test --locked --test real_acpee "$handoff" -- --exact --ignored
       - name: Check agent runtime bridges
         if: matrix.os == 'ubuntu-latest'
         run: node --test tests/bridges.mjs

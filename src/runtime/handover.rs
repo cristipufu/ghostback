@@ -16,7 +16,7 @@ use super::launch::{Launch, ResumeTarget, Shell, coordinator_dir};
 use super::pty::{self, PtyMeta};
 use super::resume::{self, Incoming, Resumed};
 use crate::acpee::{self, Subagent};
-use crate::handoff::note::{self, Member, Note};
+use crate::handoff::note::{self, Member, Note, Team};
 use crate::handoff::seats::{self, Seat};
 use crate::handoff::thread::{self, Entry};
 use crate::handoff::{self, repository};
@@ -54,6 +54,7 @@ fn member(worker: &Subagent) -> Member {
     .flatten()
     .collect();
     Member {
+        agent_id: worker.id.clone(),
         name: worker.name.clone(),
         role: worker.role.clone(),
         runs: runs.join(" "),
@@ -65,13 +66,22 @@ fn member(worker: &Subagent) -> Member {
     }
 }
 
-/// The coordinator's subagents as acpee reports them now. `None` when acpee
-/// did not answer.
-fn members(state_dir: &Path, key: &str) -> Option<Vec<Member>> {
-    let (_, read) = acpee::load_workers(state_dir, &[key.to_owned()])
-        .into_iter()
-        .next()?;
-    Some(read?.iter().map(member).collect())
+/// Sample the handoff cursor and worker list together before releasing the outgoing host.
+fn read_team(binary: &Path, dir: &Path, key: &str) -> Option<Team> {
+    let mut snapshot = acpee::worker_snapshot(Some(binary), dir, key, &|| false)?;
+    snapshot
+        .workers
+        .sort_by_key(|worker| match worker.status.as_str() {
+            _ if worker.waiting => 0,
+            "awaiting_interrupt" => 0,
+            "running_turn" | "spawning" => 1,
+            "idle" => 2,
+            _ => 3,
+        });
+    Some(Team::from_snapshot(
+        snapshot.workers.iter().map(member),
+        snapshot.seq,
+    ))
 }
 
 /// What the incoming agent needs to know, gathered while the outgoing one
@@ -84,7 +94,7 @@ struct Briefing {
 }
 
 fn brief(
-    state_dir: &Path,
+    binary: &Path,
     dir: &Path,
     binding: &Binding,
     to: Agent,
@@ -94,7 +104,7 @@ fn brief(
     let seat = seats::of(dir, to);
     let seen = seat.as_ref().map_or(0, |seat| seat.seen.min(thread.len()));
     let repository = repository::describe(cwd, seat.as_ref().and_then(|seat| seat.head.as_deref()));
-    let members = members(state_dir, &binding.session.terminal_key);
+    let team = read_team(binary, dir, &binding.session.terminal_key);
     let text = note::compose(&Note {
         from: binding.session.agent,
         to,
@@ -102,7 +112,7 @@ fn brief(
         unseen: &thread[seen..],
         thread: &thread::path(dir),
         repository: repository.as_deref(),
-        members: members.as_deref(),
+        team: team.as_ref(),
     });
     Ok(Briefing {
         note: handoff::save_note(dir, to, &text)?,
@@ -153,7 +163,7 @@ pub fn hand_over(
     let cwd = Launch::load(state_dir, key)
         .map_or_else(|| binding.session.cwd.clone(), |launch| launch.cwd);
     let thread = thread::read(&dir);
-    let briefing = brief(state_dir, &dir, &binding, to, &cwd, &thread)?;
+    let briefing = brief(acpee, &dir, &binding, to, &cwd, &thread)?;
     keep_seat(&dir, &binding, &cwd, &thread)?;
 
     // From here on the outgoing agent is stopped. The session's viewports

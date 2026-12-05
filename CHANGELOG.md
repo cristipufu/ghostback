@@ -2,6 +2,12 @@
 
 Each section becomes the notes of that release.
 
+## 0.2.7
+
+- Coordinators use the work-item tools offered by acpee 0.4.5 to carry an assignment from builder through review and merge. Rolling pools use compact waits, and the coordinator can retrieve one full review when it needs the findings.
+- Handing a session to another agent now directs it to open assignments even when all workers are idle or have exited. The handoff note includes the daemon’s wait cursor when available so the incoming coordinator can pick up changes during the switch. It lists up to 16 workers by name and agent ID, with unanswered questions and active turns first.
+- Graveyard follows the capabilities of the connected daemon. Existing sessions on older acpee versions continue through the worker workflow. Start a fresh coordinator with an acpee 0.4.5 daemon to use the board alongside an older active session.
+
 ## 0.2.6
 
 - The live sidebar now gives each acpee status command five seconds to answer. A busy coordinator can take longer than the previous 1.5-second limit, particularly when it has many workers.
